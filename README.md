@@ -54,7 +54,9 @@ Connections live in **`.env`** (one ADO.NET connection string per line — see
 HML=Data Source=...;Initial Catalog=your_db_hml;User Id=...;Password=...;Encrypt=true;TrustServerCertificate=true
 ```
 
-Optional suffixes `<NAME>_READONLY=true|false`, `<NAME>_PROD=true|false`, and `<NAME>_DESC=<text>` (an explanation shown by `dbq conns`);
+Optional suffixes `<NAME>_READONLY=true|false`, `<NAME>_PROD=true|false`, `<NAME>_DESC=<text>` (an explanation shown by `dbq conns`),
+`<NAME>_SCHEMA`, `<NAME>_PROJECT` and `<NAME>_ROUTES` (tenants that live in another database — see
+[Tenants in more than one database](#tenants-in-more-than-one-database-conn_routes));
 without them, `readonly`/`prod` are inferred (a *reader* user, or a db/server
 whose name contains `prd|prod|pro-`). Readonly connections refuse mutations;
 prod connections require `--force-prod`.
@@ -378,6 +380,39 @@ node index.js schemas DEV1 --table Contract    # which tenants have this table
 The second form also exposes tenant drift — on `DEV1`, `Contract` has 15 columns in
 `tenant1` but 12 in `tenant2` and `tenant3`.
 
+### Tenants in more than one database (`<CONN>_ROUTES`)
+
+Not every system keeps all its tenants as schemas of one database: a country, a large client or a
+legacy tenant may have a database of its own, on the same server or another one. Without help that
+means one connection per database, and knowing which one holds which tenant. `<CONN>_ROUTES` lets a
+single connection cover them all:
+
+```
+APP=Data Source=server-a;Initial Catalog=app_main;User Id=...;Password=...
+APP_ROUTES=tenant4:app_b, tenant5:app_b, tenant13:server-c/app_c
+```
+
+- A listed schema lives in its database (`<schema>:<database>`, or `<schema>:<server>/<database>` on
+  another server); **any other schema stays in `Initial Catalog`**. The credentials and the
+  authentication are the connection's — only where the pool connects changes. Route every schema of a
+  tenant that sits there (e.g. its auxiliary schemas too), or those go to `Initial Catalog`.
+- **Which database a call uses:** the table's schema for `select`, `count`, `describe`, `insert`,
+  `update`, `delete` (qualified name › `--schema` › `<CONN>_SCHEMA`); the schemas named in the SQL for
+  `query`, `exec` and `ddl`, or `--schema` when the SQL names no routed one. A routed call says so on
+  stderr: `-- APP: tenant13 → server-c/app_c`.
+- **One statement, one database.** SQL that names tenants of two databases (a join of `tenant4` with
+  `tenant13`) is refused before connecting — split it. List a tenant of `Initial Catalog` in the routes
+  too (`tenant1:app_main`) when you want that mix caught as well; unlisted names are not checked,
+  because a qualifier in SQL can also be a table alias.
+- `schemas` and `catalog` read every database; each contributes only its own schemas, so a stale copy
+  of a routed tenant left in `Initial Catalog` is not listed as the tenant. `schemas` also reports a
+  route whose schema does not exist in its database. `find`, `context` and the failure hints work on
+  the merged catalog.
+- The journal records the database of every change, and **`revert` refuses** when the connection now
+  sends that schema somewhere else (an edited `_ROUTES` or `Initial Catalog`).
+- A prod-looking routed database makes the connection prod (and read-only) unless `_PROD` /
+  `_READONLY` say otherwise. `connections.json` takes the same text in a `"routes"` field.
+
 ## Examples
 
 ```bash
@@ -407,7 +442,7 @@ node index.js revert-last
 
 ## Tests
 
-`npm test` (`node --test`) — 209 tests in `test/`, no database or network (the CLI cases run against fake connections via `DBQ_ENV_FILE`, a temp `dbq.sqlite` via `DBQ_DB_FILE`, and stop before connecting; the context storage runs on an in-memory SQLite). `main()` runs only behind
+`npm test` (`node --test`) — 244 tests in `test/`, no database or network (the CLI cases run against fake connections via `DBQ_ENV_FILE`, a temp `dbq.sqlite` via `DBQ_DB_FILE`, and stop before connecting; the context storage runs on an in-memory SQLite). `main()` runs only behind
 `require.main === module`, so the module imports cleanly into the tests.
 
 ## License

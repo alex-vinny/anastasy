@@ -61,6 +61,11 @@
  *                                          journal counts of the last 30 days [--format json]
  *   The catalog is per connection; history and joins are per PROJECT: <CONN>_PROJECT=<name> in .env
  *   groups the connections of one system (dev/hml/prd); unset, a connection is its own project.
+ *   Tenants in more than one database: <CONN>_ROUTES=tenant4:db_b, tenant13:server_c/db_c in .env sends
+ *   those schemas to their own database (same credentials); any other schema stays in Initial Catalog.
+ *   The table's schema (select/count/describe/insert/update/delete) or the schemas named in the SQL
+ *   (query/exec/ddl; --schema when the SQL names none) pick the database; SQL naming tenants of two
+ *   databases is refused. schemas and catalog cover every database; revert checks the database.
  *   joins    <conn> <table>                Join columns of a table: declared FKs + equalities seen in reads
  *   history  [<conn>] [--table T] [--grep text] [--failed] [--top N] [--raw]
  *                                          Reads as fingerprints (literals shown as ?); --raw shows the last
@@ -445,7 +450,7 @@ function parseConnString(cs) {
   };
 }
 
-// Reads a .env (KEY=connstring). Optional suffixes <NAME>_READONLY / _PROD / _DESC / _SCHEMA / _PROJECT.
+// Reads a .env (KEY=connstring). Optional suffixes <NAME>_READONLY / _PROD / _DESC / _SCHEMA / _PROJECT / _ROUTES.
 function parseEnv(text) {
   const raw = {};
   for (let line of text.split(/\r?\n/)) {
@@ -460,11 +465,19 @@ function parseEnv(text) {
   }
   const conns = {};
   for (const [key, val] of Object.entries(raw)) {
-    if (/_(READONLY|PROD|DESC|SCHEMA|PROJECT)$/i.test(key)) continue;
+    if (/_(READONLY|PROD|DESC|SCHEMA|PROJECT|ROUTES)$/i.test(key)) continue;
     if (!/data source\s*=|server\s*=/i.test(val)) continue; // connection strings only
     const p = parseConnString(val);
+    // Tenants of this connection that live in another database (same credentials). A bad value is kept
+    // as an error and reported when the connection is used: parsing the .env never exits.
+    if (raw[key + '_ROUTES'] !== undefined) {
+      try { p.routes = parseRoutes(raw[key + '_ROUTES']); }
+      catch (e) { p.routesError = `${key}_ROUTES: ${e.message}`; }
+    }
     const isReader = (p.user || '').toLowerCase().includes('reader');
-    const looksProd = /prd|prod|pro-/i.test(`${p.database || ''} ${p.server || ''}`);
+    // Every database the connection can reach counts: one prod-looking route makes it prod.
+    const reach = [p, ...Object.values(p.routes || {})].map(t => `${t.database || ''} ${t.server || ''}`).join(' ');
+    const looksProd = /prd|prod|pro-/i.test(reach);
     const roFlag = raw[key + '_READONLY'];
     const prodFlag = raw[key + '_PROD'];
     p.prod = prodFlag !== undefined ? /^(true|1|yes)$/i.test(prodFlag) : looksProd;
@@ -497,7 +510,147 @@ function getConn(name) {
   const conns = loadConnections();
   const c = conns[name];
   if (!c) fail(`Connection "${name}" does not exist. Use 'conns' to list.`);
+  if (c.routesError) fail(c.routesError);
+  if (typeof c.routes === 'string') { // connections.json may carry the same text as the .env key
+    try { c.routes = parseRoutes(c.routes); } catch (e) { fail(`Connection "${name}" routes: ${e.message}`); }
+  }
   return c;
+}
+
+// ------------------------------------------------------- tenant routes ----
+// Some systems keep every tenant as a schema of one database; others give a tenant (or a country, or a
+// legacy client) a database of its own on the same or another server. `<CONN>_ROUTES` lets ONE
+// connection cover both: the listed schemas live in the named database, everything else in the
+// connection's own `Initial Catalog`. Same credentials everywhere — the route changes only where the
+// pool connects. One statement still runs in one database: SQL that names tenants of two databases is
+// refused, never sent half-right.
+//
+//   APP_ROUTES=tenant4:app_db_b, tenant13:app_db_c, tenant85:other-server/app_db_d
+
+/** Pure: `tenantA:dbA, tenantB:server/dbB` → { tenanta: { schema, server?, database } }. Throws on a bad entry. */
+function parseRoutes(text) {
+  const routes = {};
+  const parts = String(text == null ? '' : text).split(',').map(s => s.trim()).filter(Boolean);
+  if (!parts.length) throw new Error('empty — expected <schema>:<database>[, <schema>:<server>/<database>]');
+  for (const part of parts) {
+    const m = part.match(/^\[?([A-Za-z_][\w$#@]*)\]?\s*[:=]\s*(?:([^\s/,]+)\/)?([^\s/,]+)$/);
+    if (!m) throw new Error(`"${part}" is not <schema>:<database> or <schema>:<server>/<database>`);
+    const key = m[1].toLowerCase();
+    if (routes[key]) throw new Error(`schema "${m[1]}" is routed twice`);
+    routes[key] = { schema: m[1], database: m[3], ...(m[2] ? { server: m[2] } : {}) };
+  }
+  return routes;
+}
+
+/** Pure: where `schema` lives for connection `c` — { server, database, routed }. */
+function targetOf(c, schema) {
+  const r = c.routes && schema != null ? c.routes[String(schema).toLowerCase()] : null;
+  const t = r ? { server: r.server || c.server, database: r.database } : { server: c.server, database: c.database };
+  return { ...t, routed: targetKey(t) !== targetKey(c) };
+}
+function targetKey(t) { return `${String(t.server || '').toLowerCase()}/${String(t.database || '').toLowerCase()}`; }
+
+/** Pure: every database `c` reaches — its own first, then each routed one — with the schemas routed there. */
+function routeTargets(c) {
+  const out = new Map([[targetKey(c), { server: c.server, database: c.database, schemas: [], base: true }]]);
+  for (const r of Object.values(c.routes || {})) {
+    const t = targetOf(c, r.schema);
+    const k = targetKey(t);
+    if (!out.has(k)) out.set(k, { server: t.server, database: t.database, schemas: [], base: false });
+    out.get(k).schemas.push(r.schema.toLowerCase());
+  }
+  return [...out.values()];
+}
+
+/**
+ * Pure: does schema `sch` (as read from database `t`) belong to that database for connection `c`?
+ * The own database keeps every schema not routed elsewhere; a routed database only its routed ones.
+ * This is what keeps a merged view (schemas, catalog) from listing a tenant twice.
+ */
+function schemaBelongs(c, t, sch) {
+  return targetKey(targetOf(c, sch)) === targetKey(t);
+}
+
+/**
+ * Pure: the identifiers used as a qualifier (`x.`) in the SQL, lower-cased — `[tenant4].[Client]`,
+ * `tenant4.Client`, `db.tenant4.Client`. Comments and string literals are skipped. Aliases come out
+ * too (`c.Name`); callers keep only the names that are routed.
+ */
+function qualifiersInSql(text) {
+  const s = String(text == null ? '' : text);
+  const out = new Set();
+  const n = s.length;
+  let i = 0;
+  let last = null; // identifier just read, waiting to see whether a '.' follows
+  const skipSpace = () => { while (i < n && /\s/.test(s[i])) i++; };
+  while (i < n) {
+    const c = s[i], d = s[i + 1];
+    if (c === '-' && d === '-') { const j = s.indexOf('\n', i); i = j === -1 ? n : j; last = null; continue; }
+    if (c === '/' && d === '*') { const j = s.indexOf('*/', i + 2); i = j === -1 ? n : j + 2; last = null; continue; }
+    if (c === "'") { i++; while (i < n) { if (s[i] === "'") { if (s[i + 1] === "'") { i += 2; continue; } i++; break; } i++; } last = null; continue; }
+    if (c === '.') { if (last) out.add(last.toLowerCase()); last = null; i++; continue; }
+    if (c === '[' || c === '"') {
+      const close = c === '[' ? ']' : '"';
+      let j = i + 1, name = '';
+      while (j < n) { if (s[j] === close) { if (s[j + 1] === close) { name += close; j += 2; continue; } break; } name += s[j]; j++; }
+      i = j + 1; last = name; skipSpace();
+      if (s[i] !== '.') last = null;
+      continue;
+    }
+    const m = /^[\p{L}_][\p{L}\p{N}_@#$]*/u.exec(s.slice(i, i + 256));
+    if (m) { last = m[0]; i += m[0].length; skipSpace(); if (s[i] !== '.') last = null; continue; }
+    last = null; i++;
+  }
+  return [...out];
+}
+
+/**
+ * Pure: the database a call runs against.
+ *   schemas  — the schemas the command names (the table's, or the SQL's qualifiers);
+ *   fallback — --schema / the connection default, used only when none of `schemas` is routed.
+ * Returns { server, database, routed, via } — `via` = the routed schema(s) that decided it.
+ * Throws when the names point at two databases: one statement, one database.
+ */
+function resolveRoute(c, { schemas = [], fallback } = {}) {
+  const base = { server: c.server, database: c.database, routed: false, via: [] };
+  if (!c.routes) return base;
+  const named = [...new Set(schemas.filter(Boolean).map(s => String(s).toLowerCase()))].filter(s => c.routes[s]);
+  const picks = named.length ? named : (fallback ? [String(fallback).toLowerCase()] : []);
+  const byTarget = new Map();
+  for (const s of picks) {
+    const t = targetOf(c, s);
+    const k = targetKey(t);
+    if (!byTarget.has(k)) byTarget.set(k, { ...t, via: [] });
+    byTarget.get(k).via.push(s);
+  }
+  if (byTarget.size > 1) {
+    const list = [...byTarget.values()].map(t => `${t.via.join('+')} → ${t.database}`).join('; ');
+    throw new Error(`the call names tenants of ${byTarget.size} databases (${list}). One statement runs in one database: split it per database.`);
+  }
+  return byTarget.size ? [...byTarget.values()][0] : base;
+}
+
+/**
+ * Pure: why a journal entry must not be reverted through `route` — the change was made in another
+ * database (entry.database is recorded at write time). null when it is safe, or when the entry is
+ * old enough not to carry the database.
+ */
+function revertDatabaseProblem(entry, route) {
+  if (!entry || !entry.database || !route || !route.database) return null;
+  if (String(entry.database).toLowerCase() === String(route.database).toLowerCase()) return null;
+  return `Entry #${entry.seq} was made in database "${entry.database}", but ${entry.connection} now sends `
+    + `schema "${entry.schema}" to "${route.database}". Revert refused: fix the connection (Initial Catalog / `
+    + `${entry.connection}_ROUTES) so the schema points at "${entry.database}" again, then revert.`;
+}
+
+/** resolveRoute for the CLI: fails with the usual ERROR line, and says on stderr where a routed call goes. */
+function routeFor(connName, schemas, fallback) {
+  const c = getConn(connName);
+  let r;
+  try { r = resolveRoute(c, { schemas, fallback }); }
+  catch (e) { return fail(`${connName}: ${e.message}`); }
+  if (r.routed) console.error(`-- ${connName}: ${r.via.join('+')} → ${r.server === c.server ? '' : r.server + '/'}${r.database}`);
+  return r;
 }
 
 // --- session password (connections without Password= in .env) ---
@@ -647,11 +800,13 @@ function timeoutFromFlag(v) {
   return Math.round(s * 1000);
 }
 
-async function getPool(name, passwordOverride) {
+// `route` (from routeFor) points the pool at a tenant's own database; without it, the connection's.
+async function getPool(name, passwordOverride, route) {
   const c = getConn(name);
+  const where = route || c;
   const cfg = {
-    server: c.server,
-    database: c.database,
+    server: where.server,
+    database: where.database,
     options: {
       encrypt: c.encrypt !== false,
       trustServerCertificate: c.trustServerCertificate !== false
@@ -677,7 +832,7 @@ async function getPool(name, passwordOverride) {
     await pool.connect();
   } catch (e) {
     if (c.authMode && /login failed/i.test(e.message)) {
-      fail(`Login failed for "${name}" with Azure AD (${e.message}). Either the token is stale (dbq auth ${name} --clear, then dbq auth ${name}) or your account is not a user in database "${c.database}".`);
+      fail(`Login failed for "${name}" with Azure AD (${e.message}). Either the token is stale (dbq auth ${name} --clear, then dbq auth ${name}) or your account is not a user in database "${where.database}".`);
     }
     if (!c.authMode && !c.password && !passwordOverride && /login failed/i.test(e.message)) {
       fail(`Login failed for "${name}" (${e.message}). The session password may have expired on the server — run: dbq auth ${name} --password <pwd>`);
@@ -1056,6 +1211,11 @@ async function cmdConns() {
     }
     console.log(`${name.padEnd(12)} ${c.server} / ${c.database}  [${tags.join(' ')}]  user=${c.user || '(azure ad)'}`);
     if (c.desc) console.log(`${' '.repeat(12)}   ↳ ${c.desc}`);
+    if (c.routesError) console.log(`${' '.repeat(12)}   ↳ ROUTES ERROR: ${c.routesError}`);
+    else if (c.routes) {
+      const list = Object.values(c.routes).map(r => `${r.schema} → ${r.server ? r.server + '/' : ''}${r.database}`).join(', ');
+      console.log(`${' '.repeat(12)}   ↳ routes: ${list} (any other schema: ${c.database})`);
+    }
     if (c.project) console.log(`${' '.repeat(12)}   ↳ project ${c.project} (history and joins shared with its other connections)`);
   }
 }
@@ -1468,21 +1628,34 @@ async function failureHints(connName, text, message) {
   }
 }
 
+/**
+ * The route of free SQL (query, exec, ddl): the routed tenants it names, else an explicit --schema.
+ * The connection's <CONN>_SCHEMA is not used here — free SQL is sent as written, so a default schema
+ * never applied to it, and silently moving it to another database would be worse.
+ */
+function sqlRoute(connName, text, flags) {
+  const explicit = flags.schema && flags.schema !== true ? String(flags.schema) : null;
+  return routeFor(connName, qualifiersInSql(text), explicit);
+}
+
 async function cmdQuery(connName, inlineSql, flags) {
   let queryText;
   try { queryText = sqlFromArgs(inlineSql, flags.file, 'query <conn> "SELECT ..." | --file <a.sql>'); }
   catch (e) { return fail(e.message); }
   ensureSelectOnly(queryText);
-  if (flags.stats) return cmdQueryWithStats(connName, queryText, flags);
+  const route = sqlRoute(connName, queryText, flags);
+  if (flags.stats) return cmdQueryWithStats(connName, queryText, flags, route);
   const ttl = ttlFromFlag(flags.cache);
+  // A routed connection answers the same text from different databases (--schema picks one): key on it.
+  const cacheKey = route.routed ? `${connName}@${route.database}` : connName;
   if (ttl) {
-    const hit = cacheGet(connName, queryText);
+    const hit = cacheGet(cacheKey, queryText);
     if (hit) { printRows(hit, flags, { fromCache: true }); return; }
   }
-  const pool = await getPool(connName);
+  const pool = await getPool(connName, undefined, route);
   try {
     const r = await logged(connName, 'query', queryText, () => pool.request().query(queryText));
-    if (ttl) cachePut(connName, queryText, r.recordset, ttl);
+    if (ttl) cachePut(cacheKey, queryText, r.recordset, ttl);
     printRows(r.recordset, flags);
   } finally {
     await pool.close();
@@ -1491,8 +1664,8 @@ async function cmdQuery(connName, inlineSql, flags) {
 
 // --stats: no result cache (a cached answer has no reads to report). The SET runs in the same batch, after
 // ensureSelectOnly has checked the caller's SQL, so the guard still sees only what the caller wrote.
-async function cmdQueryWithStats(connName, queryText, flags) {
-  const pool = await getPool(connName);
+async function cmdQueryWithStats(connName, queryText, flags, route) {
+  const pool = await getPool(connName, undefined, route);
   try {
     const req = pool.request();
     const messages = [];
@@ -1513,12 +1686,13 @@ async function cmdSelect(connName, flags) {
   const top = clampTop(flags.top || DEFAULT_TOP);
   const where = flags.where ? `WHERE ${flags.where}` : '';
   const q = `SELECT TOP (${top}) ${cols} FROM ${qual(schema, table)} ${where}`.trim();
+  const route = routeFor(connName, [schema]);
   const ttl = ttlFromFlag(flags.cache);
   if (ttl) {
     const hit = cacheGet(connName, q);
     if (hit) { console.log('SQL> ' + q); printRows(hit, flags, { fromCache: true }); return; }
   }
-  const pool = await getPool(connName);
+  const pool = await getPool(connName, undefined, route);
   try {
     console.log('SQL> ' + q);
     const r = await logged(connName, 'select', q, () => pool.request().query(q));
@@ -1533,7 +1707,7 @@ async function cmdCount(connName, flags) {
   const { schema, table } = resolveTarget(connName, flags);
   const where = flags.where ? `WHERE ${flags.where}` : '';
   const q = `SELECT COUNT(*) AS n FROM ${qual(schema, table)} ${where}`.trim();
-  const pool = await getPool(connName);
+  const pool = await getPool(connName, undefined, routeFor(connName, [schema]));
   try {
     const r = await logged(connName, 'count', q, () => pool.request().query(q));
     console.log(r.recordset[0].n);
@@ -1552,52 +1726,65 @@ async function cmdCount(connName, flags) {
  */
 async function cmdSchemas(connName, flags) {
   const table = (flags.table && flags.table !== true) ? String(flags.table).replace(/^.*\./, '') : null;
-  const pool = await getPool(connName);
-  try {
-    const req = pool.request();
-    let q;
-    if (table) {
-      req.input('t', table);
-      q = `SELECT s.name AS [schema], COUNT(c.column_id) AS columns
-           FROM sys.schemas s
-           JOIN sys.tables  t ON t.schema_id = s.schema_id AND t.name = @t
-           LEFT JOIN sys.columns c ON c.object_id = t.object_id
-           GROUP BY s.name ORDER BY s.name`;
-    } else {
-      q = `SELECT s.name AS [schema], COUNT(t.object_id) AS tables
-           FROM sys.schemas s
-           LEFT JOIN sys.tables t ON t.schema_id = s.schema_id
-           WHERE s.name NOT IN ('sys','INFORMATION_SCHEMA','guest','db_owner','db_accessadmin',
-                'db_securityadmin','db_ddladmin','db_backupoperator','db_datareader',
-                'db_datawriter','db_denydatareader','db_denydatawriter')
-           GROUP BY s.name ORDER BY s.name`;
+  const c = getConn(connName);
+  const targets = routeTargets(c);
+  const q = table
+    ? `SELECT s.name AS [schema], COUNT(c.column_id) AS columns
+       FROM sys.schemas s
+       JOIN sys.tables  t ON t.schema_id = s.schema_id AND t.name = @t
+       LEFT JOIN sys.columns c ON c.object_id = t.object_id
+       GROUP BY s.name ORDER BY s.name`
+    : `SELECT s.name AS [schema], COUNT(t.object_id) AS tables
+       FROM sys.schemas s
+       LEFT JOIN sys.tables t ON t.schema_id = s.schema_id
+       WHERE s.name NOT IN ('sys','INFORMATION_SCHEMA','guest','db_owner','db_accessadmin',
+            'db_securityadmin','db_ddladmin','db_backupoperator','db_datareader',
+            'db_datawriter','db_denydatareader','db_denydatawriter')
+       GROUP BY s.name ORDER BY s.name`;
+  // One read per database; each keeps only the schemas that belong to it (a stale copy of a routed
+  // tenant left in the own database is not listed as if it were the tenant).
+  const rows = [];
+  const missing = [];
+  for (const t of targets) {
+    const pool = await getPool(connName, undefined, t);
+    try {
+      const req = pool.request();
+      if (table) req.input('t', table);
+      const got = ((await req.query(q)).recordset || []).filter(r => !c.routes || schemaBelongs(c, t, r.schema));
+      got.forEach(r => rows.push({ ...r, database: t.database }));
+      if (!table) {
+        const seen = new Set(got.map(r => String(r.schema).toLowerCase()));
+        t.schemas.filter(s => !seen.has(s)).forEach(s => missing.push(`${s} → ${t.database}`));
+      }
+    } finally {
+      await pool.close();
     }
-    const r = await req.query(q);
-    const rows = r.recordset || [];
-    if (!rows.length) {
-      console.log(table ? `No schema in this database has a table named "${table}".` : 'No user schemas found.');
-      return;
-    }
-    const perConn = connDefaultSchema(connName);
+  }
+  rows.sort((a, b) => String(a.schema).localeCompare(String(b.schema)));
+  const perConn = connDefaultSchema(connName);
+  if (!rows.length) {
+    console.log(table ? `No schema ${c.routes ? 'reachable from this connection' : 'in this database'} has a table named "${table}".` : 'No user schemas found.');
+  } else {
     console.log(table
       ? `Schemas holding "${table}" on ${connName}:`
       : `User schemas on ${connName}:`);
     for (const row of rows) {
       const isDefault = row.schema === (perConn || DEFAULT_SCHEMA);
       const count = table ? `${row.columns} column(s)` : `${row.tables} table(s)`;
-      console.log(`  ${String(row.schema).padEnd(12)} ${count}${isDefault ? '   <- current default' : ''}`);
+      const where = c.routes ? `   ${row.database}` : '';
+      console.log(`  ${String(row.schema).padEnd(12)} ${count}${where}${isDefault ? '   <- current default' : ''}`);
     }
-    console.log(`\nDefault in use: ${perConn ? `${perConn} (from ${connName}_SCHEMA in .env)` : `${DEFAULT_SCHEMA} (global fallback)`}.`);
-    if (!perConn) console.log(`Pin one per connection by adding  ${connName}_SCHEMA=<schema>  to .env.`);
-  } finally {
-    await pool.close();
   }
+  if (missing.length) console.log(`\nRouted but NOT FOUND in its database: ${missing.join(', ')} — check ${connName}_ROUTES.`);
+  if (!rows.length) return;
+  console.log(`\nDefault in use: ${perConn ? `${perConn} (from ${connName}_SCHEMA in .env)` : `${DEFAULT_SCHEMA} (global fallback)`}.`);
+  if (!perConn) console.log(`Pin one per connection by adding  ${connName}_SCHEMA=<schema>  to .env.`);
 }
 
 async function cmdDescribe(connName, table, flags) {
   if (!table && !flags.table) fail('usage: describe <conn> <table> [--schema sch]');
   const { schema, table: tbl } = resolveTarget(connName, { ...flags, table: table || flags.table });
-  const pool = await getPool(connName);
+  const pool = await getPool(connName, undefined, routeFor(connName, [schema]));
   try {
     const meta = await getTableMeta(pool, connName, schema, tbl, !!flags.refresh);
     if (!meta) fail(`Table ${schema}.${tbl} not found.\n`
@@ -1621,7 +1808,8 @@ async function cmdUpdate(connName, flags) {
   const where = flags.where || fail('--where required (prevents UPDATE without a filter)');
   const setObj = JSON.parse(flags.set || fail('--set \'{"col":value}\' required'));
 
-  const pool = await getPool(connName);
+  const route = routeFor(connName, [schema]);
+  const pool = await getPool(connName, undefined, route);
   const tx = new sql.Transaction(pool);
   try {
     await tx.begin();
@@ -1665,7 +1853,7 @@ async function cmdUpdate(connName, flags) {
       id: `u${Date.now()}`,
       timestamp: nowIso(),
       connection: connName,
-      database: getConn(connName).database,
+      database: route.database,
       op: 'update',
       schema, table, pk,
       statement: updSql,
@@ -1692,7 +1880,8 @@ async function cmdDelete(connName, flags) {
   const pk = flags.pk || 'Id';
   const where = flags.where || fail('--where required (prevents DELETE without a filter)');
 
-  const pool = await getPool(connName);
+  const route = routeFor(connName, [schema]);
+  const pool = await getPool(connName, undefined, route);
   const tx = new sql.Transaction(pool);
   try {
     await tx.begin();
@@ -1722,7 +1911,7 @@ async function cmdDelete(connName, flags) {
       id: `d${Date.now()}`,
       timestamp: nowIso(),
       connection: connName,
-      database: getConn(connName).database,
+      database: route.database,
       op: 'delete',
       schema, table, pk,
       statement: delSql,
@@ -1777,7 +1966,8 @@ async function cmdInsert(connName, flags) {
     return `DECLARE @ids TABLE ([pk] sql_variant); INSERT INTO ${qual(schema, table)} (${colList}) OUTPUT INSERTED.[${pk}] INTO @ids ([pk]) VALUES (${valList}); SELECT [pk] AS pk FROM @ids;`;
   };
 
-  const pool = await getPool(connName);
+  const route = routeFor(connName, [schema]);
+  const pool = await getPool(connName, undefined, route);
   const tx = new sql.Transaction(pool);
   try {
     await tx.begin();
@@ -1804,7 +1994,7 @@ async function cmdInsert(connName, flags) {
       id: `i${Date.now()}`,
       timestamp: nowIso(),
       connection: connName,
-      database: getConn(connName).database,
+      database: route.database,
       op: 'insert',
       schema, table, pk,
       statement: insSql,
@@ -1872,7 +2062,7 @@ async function cmdExec(connName, inlineSql, flags) {
   if (flags.out === true || flags.out === '') return fail('--out needs a file path.');
   const json = String(flags.format || '').toLowerCase() === 'json';
 
-  const pool = await getPool(connName);
+  const pool = await getPool(connName, undefined, sqlRoute(connName, text, flags));
   const tx = new sql.Transaction(pool);
   let open = false;
   try {
@@ -1931,16 +2121,17 @@ async function cmdDdl(connName, stmtText, flags) {
 
   const batches = splitDdlBatches(text);
   if (batches.length === 0) fail('No statement found.');
+  const route = sqlRoute(connName, text, flags);
 
   if (!flags.yes) {
     console.log('[DRY-RUN] (no --yes, not applied)');
-    console.log(`Connection: ${connName} (${getConn(connName).database})  |  batches: ${batches.length}`);
+    console.log(`Connection: ${connName} (${route.database})  |  batches: ${batches.length}`);
     batches.forEach((b, i) => console.log(`--- batch ${i + 1} ---\n${b}`));
     console.log('⚠️  DDL is NOT revertible by the journal. Review before running with --yes.');
     return;
   }
 
-  const pool = await getPool(connName);
+  const pool = await getPool(connName, undefined, route);
   const useTx = !flags['no-tx'];
   const tx = useTx ? new sql.Transaction(pool) : null;
   let ran = 0;
@@ -1956,7 +2147,7 @@ async function cmdDdl(connName, stmtText, flags) {
       id: `x${Date.now()}`,
       timestamp: nowIso(),
       connection: connName,
-      database: getConn(connName).database,
+      database: route.database,
       op: 'ddl',
       schema: flags.schema || '-', table: '-', pk: '-',
       statement: text,
@@ -2030,16 +2221,29 @@ async function ensureCatalog(connName, refresh) {
   getConn(connName); // unknown connection fails here, before any network
   const d = db();
   if (!refresh && !ctx.catalogStale(d, connName)) return ctx.catalogMeta(d, connName);
-  const pool = await getPool(connName);
-  try {
-    const t0 = Date.now();
-    const [tables, columns, fks] = await Promise.all(
-      ['tables', 'columns', 'fks'].map(k => pool.request().query(ctx.CATALOG_SQL[k]).then(r => r.recordset)));
-    ctx.storeCatalog(d, connName, { tables, columns, fks });
-    console.error(`-- catalog of ${connName} read: ${tables.length} tables, ${columns.length} columns, ${fks.length} FK columns (${Date.now() - t0} ms)`);
-  } finally {
-    await pool.close();
+  const c = getConn(connName);
+  const t0 = Date.now();
+  const all = { tables: [], columns: [], fks: [] };
+  // A routed connection's catalog is the union of its databases, each contributing only its own schemas
+  // (the catalog key is connection + schema + table: the same schema from two databases would collide).
+  for (const t of routeTargets(c)) {
+    const pool = await getPool(connName, undefined, t);
+    try {
+      const [tables, columns, fks] = await Promise.all(
+        ['tables', 'columns', 'fks'].map(k => pool.request().query(ctx.CATALOG_SQL[k]).then(r => r.recordset)));
+      const mine = (r) => !c.routes || schemaBelongs(c, t, r.sch);
+      // concat, not push(...rows): a big multi-tenant database has hundreds of thousands of columns,
+      // more than a call can take as arguments ("Maximum call stack size exceeded").
+      all.tables = all.tables.concat(tables.filter(mine));
+      all.columns = all.columns.concat(columns.filter(mine));
+      all.fks = all.fks.concat(fks.filter(mine));
+    } finally {
+      await pool.close();
+    }
   }
+  ctx.storeCatalog(d, connName, all);
+  const dbs = c.routes ? ` from ${routeTargets(c).length} databases` : '';
+  console.error(`-- catalog of ${connName} read${dbs}: ${all.tables.length} tables, ${all.columns.length} columns, ${all.fks.length} FK columns (${Date.now() - t0} ms)`);
   return ctx.catalogMeta(d, connName);
 }
 
@@ -2132,7 +2336,14 @@ async function cmdRevert(id, flags) {
   }
   assertWritable(entry.connection, flags);
 
-  const pool = await getPool(entry.connection);
+  // The undo goes back to the database the change was made in. If the connection now points that
+  // schema somewhere else (an edited Initial Catalog or _ROUTES), stop instead of "restoring" rows
+  // into a different database.
+  // (DDL is never auto-reverted: it keeps its own message below.)
+  const route = routeFor(entry.connection, [entry.schema]);
+  const problem = entry.undo && entry.undo.kind !== 'none' ? revertDatabaseProblem(entry, route) : null;
+  if (problem) fail(problem);
+  const pool = await getPool(entry.connection, undefined, route);
   const tx = new sql.Transaction(pool);
   try {
     await tx.begin();
@@ -2299,4 +2510,5 @@ module.exports = {
   stripSqlNoise, analyzeReadOnlySql, nonProdWriteRefusal, splitDdlBatches, execJsonDocument,
   DEFAULT_SCHEMA, DEFAULT_TOP, MAX_TOP, KNOWN_FLAGS,
   migrateLegacyDb, resolveStateDir, moveFile,
+  parseRoutes, targetOf, routeTargets, schemaBelongs, qualifiersInSql, resolveRoute, revertDatabaseProblem,
 };
