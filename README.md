@@ -308,12 +308,18 @@ the file; otherwise it does not, since it holds the whole file for that moment. 
 
 | Operation | What is recorded | Revert |
 |---|---|---|
-| `update` | full snapshot of the affected rows (before) | `UPDATE` restoring the values by PK |
-| `delete` | full snapshot of the removed rows | `INSERT` them back (with `IDENTITY_INSERT` if the PK is an identity) |
+| `update` | full snapshot of the affected rows (before) | `UPDATE` restoring the values by PK; identity columns stay as they are |
+| `delete` | full snapshot of the removed rows | `INSERT` them back, with their identity values (`IDENTITY_INSERT` in the same statement as each `INSERT`) |
 | `insert` | the inserted PKs (via `OUTPUT INSERTED`) | `DELETE` those PKs |
 | `ddl` | the DDL text only (for audit) | **not auto-revertible** — undo manually with another `ddl` |
 
 Each mutation runs in a transaction, so the snapshot and the change are atomic.
+
+The snapshot holds whole rows, so it also carries columns SQL Server will not take in an `UPDATE SET` or an
+`INSERT` column list: computed columns, `rowversion` and the `GENERATED ALWAYS` period columns of a temporal
+table. `revert` reads them from `sys.columns`, leaves them out, and names them on stderr (`-- not written back
+(SQL Server sets them): FullName (computed)`). The computed value comes back on its own; a `rowversion` gets a
+new value, as after any write.
 
 **Known limitation: composite primary keys.** The journal key is a single column (`--pk`, default `Id`). On a
 table whose primary key has two or more columns (a link table such as user × unit), `insert` records only the
@@ -401,7 +407,7 @@ node index.js revert-last
 
 ## Tests
 
-`npm test` (`node --test`) — 203 tests in `test/`, no database or network (the CLI cases run against fake connections via `DBQ_ENV_FILE`, a temp `dbq.sqlite` via `DBQ_DB_FILE`, and stop before connecting; the context storage runs on an in-memory SQLite). `main()` runs only behind
+`npm test` (`node --test`) — 209 tests in `test/`, no database or network (the CLI cases run against fake connections via `DBQ_ENV_FILE`, a temp `dbq.sqlite` via `DBQ_DB_FILE`, and stop before connecting; the context storage runs on an in-memory SQLite). `main()` runs only behind
 `require.main === module`, so the module imports cleanly into the tests.
 
 ## License

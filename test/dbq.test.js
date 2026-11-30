@@ -694,3 +694,55 @@ test('CLI query: DECLARE + EXEC is refused before connecting', () => {
     assert.strictEqual(ctx.settingFromEnv('K', undefined, 'OUTRO=1'), undefined);
   });
 }
+
+// ── revertColumns: computed, rowversion and GENERATED ALWAYS columns stay out of the revert ─────────────
+{
+  const { revertColumns, revertColumnInfo, REVERT_COLUMNS_SQL } = require('../index.js');
+  // Shape of a contact table: FullName is computed from FirstName + LastName.
+  const info = revertColumnInfo([
+    { name: 'Id', ident: true, skip: null },
+    { name: 'FirstName', ident: false, skip: null },
+    { name: 'LastName', ident: false, skip: null },
+    { name: 'FullName', ident: false, skip: 'computed' },
+    { name: 'RowVer', ident: false, skip: 'rowversion' },
+    { name: 'ValidFrom', ident: false, skip: 'generated always' },
+  ]);
+  const row = { Id: 7, FirstName: 'Ana', LastName: 'Lima', FullName: 'Ana Lima', RowVer: Buffer.from([1]), ValidFrom: new Date(0) };
+
+  test('revertColumns restore: PK, identity and columns the server sets are not in the SET', () => {
+    const { cols, skipped } = revertColumns(row, info, { kind: 'restore', pk: 'Id' });
+    assert.deepStrictEqual(cols, ['FirstName', 'LastName']);
+    assert.deepStrictEqual(skipped.map(s => `${s.name}:${s.reason}`), ['FullName:computed', 'RowVer:rowversion', 'ValidFrom:generated always']);
+  });
+
+  test('revertColumns reinsert: keeps the identity PK (IDENTITY_INSERT) and drops what the server sets', () => {
+    assert.deepStrictEqual(revertColumns(row, info, { kind: 'reinsert', pk: 'Id' }).cols, ['Id', 'FirstName', 'LastName']);
+  });
+
+  test('revertColumns: a non-PK identity column is never in an UPDATE SET', () => {
+    const i2 = revertColumnInfo([{ name: 'Code', ident: 1, skip: null }, { name: 'Seq', ident: 0, skip: null }]);
+    assert.deepStrictEqual(revertColumns({ Code: 'A', Seq: 3, Name: 'x' }, i2, { kind: 'restore', pk: 'Code' }).cols, ['Seq', 'Name']);
+    const i3 = revertColumnInfo([{ name: 'Code', ident: 0, skip: null }, { name: 'Seq', ident: 1, skip: null }]);
+    assert.deepStrictEqual(revertColumns({ Code: 'A', Seq: 3 }, i3, { kind: 'restore', pk: 'Code' }).cols, []);
+  });
+
+  test('revertColumns: name match ignores case; without column info every column is written back', () => {
+    assert.deepStrictEqual(revertColumns({ Id: 1, fullname: 'x', LastName: '1' }, info, { kind: 'restore', pk: 'Id' }).cols, ['LastName']);
+    assert.deepStrictEqual(revertColumns({ Id: 1, A: 2 }, new Map(), { kind: 'restore', pk: 'Id' }).cols, ['A']);
+  });
+
+  test('reinsertSql: identity table gets SET IDENTITY_INSERT ON/OFF in the same statement as the INSERT', () => {
+    const { reinsertSql } = require('../index.js');
+    const names = { Id: 'r0', LastName: 'r1' };
+    assert.strictEqual(reinsertSql('[dbo].[T]', ['Id', 'LastName'], names, true),
+      'SET IDENTITY_INSERT [dbo].[T] ON; INSERT INTO [dbo].[T] ([Id], [LastName]) VALUES (@r0, @r1); SET IDENTITY_INSERT [dbo].[T] OFF;');
+    assert.strictEqual(reinsertSql('[dbo].[T]', ['LastName'], names, false), 'INSERT INTO [dbo].[T] ([LastName]) VALUES (@r1);');
+  });
+
+  test('REVERT_COLUMNS_SQL: reads computed, rowversion and GENERATED ALWAYS from the catalog, by parameter', () => {
+    assert.match(REVERT_COLUMNS_SQL, /is_computed = 1/);
+    assert.match(REVERT_COLUMNS_SQL, /t\.name = 'timestamp'/);
+    assert.match(REVERT_COLUMNS_SQL, /GeneratedAlwaysType/);
+    assert.match(REVERT_COLUMNS_SQL, /OBJECT_ID\(@obj\)/);
+  });
+}

@@ -927,6 +927,46 @@ function bindParams(request, obj, prefix) {
   return names;
 }
 
+// The update/delete snapshot is the whole row, so it also carries columns SQL Server refuses in an
+// UPDATE SET or an INSERT column list: computed columns, rowversion (sys.types name 'timestamp') and the
+// GENERATED ALWAYS period columns of a temporal table. COLUMNPROPERTY returns NULL for an unknown property
+// on servers older than 2016, hence the ISNULL instead of sys.columns.generated_always_type.
+const REVERT_COLUMNS_SQL = `SELECT c.name, c.is_identity AS ident,
+       CASE WHEN c.is_computed = 1 THEN 'computed'
+            WHEN t.name = 'timestamp' THEN 'rowversion'
+            WHEN ISNULL(COLUMNPROPERTY(c.object_id, c.name, 'GeneratedAlwaysType'), 0) <> 0 THEN 'generated always'
+       END AS skip
+FROM sys.columns c
+JOIN sys.types t ON t.user_type_id = c.user_type_id
+WHERE c.object_id = OBJECT_ID(@obj)`;
+
+// Which snapshot columns a revert writes back. `info` maps a lower-cased column name to
+// { skip: reason|null, identity: bool } (from REVERT_COLUMNS_SQL). 'restore' (undo of an update) leaves out
+// the PK, which goes in the WHERE, and identity columns, which no UPDATE can set. 'reinsert' (undo of a
+// delete) keeps identity columns: reinsertSql turns IDENTITY_INSERT on for them.
+function revertColumns(row, info, { kind, pk }) {
+  const cols = [], skipped = [];
+  for (const c of Object.keys(row)) {
+    const i = info.get(c.toLowerCase());
+    if (i && i.skip) { skipped.push({ name: c, reason: i.skip }); continue; }
+    if (kind === 'restore' && (c === pk || (i && i.identity))) continue;
+    cols.push(c);
+  }
+  return { cols, skipped };
+}
+
+// One statement per reinserted row. A parameterized query runs through sp_executesql, and a SET inside it
+// lasts only until that call returns: SET IDENTITY_INSERT sent as its own query was already OFF when the
+// INSERT ran ("Cannot insert explicit value for identity column"), so the SET goes in the same text.
+function reinsertSql(qualName, cols, names, identity) {
+  const ins = `INSERT INTO ${qualName} (${cols.map(c => `[${c}]`).join(', ')}) VALUES (${cols.map(c => `@${names[c]}`).join(', ')});`;
+  return identity ? `SET IDENTITY_INSERT ${qualName} ON; ${ins} SET IDENTITY_INSERT ${qualName} OFF;` : ins;
+}
+
+function revertColumnInfo(recordset) {
+  return new Map(recordset.map(r => [String(r.name).toLowerCase(), { skip: r.skip || null, identity: r.ident === true || r.ident === 1 }]));
+}
+
 function clampTop(v) {
   const n = parseInt(v, 10);
   if (!Number.isFinite(n) || n <= 0) return DEFAULT_TOP;
@@ -2098,11 +2138,22 @@ async function cmdRevert(id, flags) {
     await tx.begin();
     const { schema, table, pk } = entry;
 
+    let colInfo = new Map();
+    if (entry.undo.kind === 'restore' || entry.undo.kind === 'reinsert') {
+      const r = await new sql.Request(tx).input('obj', qual(schema, table)).query(REVERT_COLUMNS_SQL);
+      colInfo = revertColumnInfo(r.recordset);
+      const { skipped } = revertColumns(entry.undo.rows[0] || {}, colInfo, { kind: entry.undo.kind, pk });
+      if (skipped.length) {
+        console.error(`-- not written back (SQL Server sets them): ${skipped.map(s => `${s.name} (${s.reason})`).join(', ')}`);
+      }
+    }
+
     if (entry.undo.kind === 'restore') {
       // UPDATE: restore each row to its prior values
       for (const row of entry.undo.rows) {
         const req = new sql.Request(tx);
-        const cols = Object.keys(row).filter(c => c !== pk);
+        const { cols } = revertColumns(row, colInfo, { kind: 'restore', pk });
+        if (!cols.length) continue;
         const names = bindParams(req, Object.fromEntries(cols.map(c => [c, row[c]])), 'r');
         req.input('pkval', row[pk]);
         const setClause = cols.map(c => `[${c}] = @${names[c]}`).join(', ');
@@ -2110,25 +2161,14 @@ async function cmdRevert(id, flags) {
       }
       console.log(`Revert update: ${entry.undo.rows.length} row(s) restored.`);
     } else if (entry.undo.kind === 'reinsert') {
-      // DELETE: reinsert the removed rows (with IDENTITY_INSERT when needed).
-      // Identity: use schema_cache if available, otherwise query live.
-      const meta = await getTableMeta(pool, entry.connection, schema, table, false).catch(() => null);
-      let identity = meta ? !!(meta.find(c => c.name === pk) || {}).identity : null;
-      if (identity === null) {
-        const r = await pool.request().query(
-          `SELECT COLUMNPROPERTY(OBJECT_ID('${schema}.${table}'), '${pk}', 'IsIdentity') AS isId`);
-        identity = r.recordset[0] && r.recordset[0].isId === 1;
-      }
-      if (identity) await new sql.Request(tx).query(`SET IDENTITY_INSERT ${qual(schema, table)} ON`);
+      // DELETE: reinsert the removed rows, with the identity values they had.
       for (const row of entry.undo.rows) {
         const req = new sql.Request(tx);
-        const cols = Object.keys(row);
-        const names = bindParams(req, row, 'r');
-        const colList = cols.map(c => `[${c}]`).join(', ');
-        const valList = cols.map(c => `@${names[c]}`).join(', ');
-        await req.query(`INSERT INTO ${qual(schema, table)} (${colList}) VALUES (${valList})`);
+        const { cols } = revertColumns(row, colInfo, { kind: 'reinsert', pk });
+        const identity = cols.some(c => (colInfo.get(c.toLowerCase()) || {}).identity);
+        const names = bindParams(req, Object.fromEntries(cols.map(c => [c, row[c]])), 'r');
+        await req.query(reinsertSql(qual(schema, table), cols, names, identity));
       }
-      if (identity) await new sql.Request(tx).query(`SET IDENTITY_INSERT ${qual(schema, table)} OFF`);
       console.log(`Revert delete: ${entry.undo.rows.length} row(s) reinserted.`);
     } else if (entry.undo.kind === 'delete-pks') {
       // INSERT: remove the inserted PKs
@@ -2253,7 +2293,7 @@ if (require.main === module) {
 module.exports = {
   parseArgs, unknownFlags, checkUnknownFlags, editDistance, wantsHelp, FLAG_HINTS,
   qual, splitTarget, resolveTarget, schemaFromEnvText,
-  parseConnString, parseEnv, clampTop, ttlFromFlag,
+  parseConnString, parseEnv, clampTop, ttlFromFlag, revertColumns, revertColumnInfo, reinsertSql, REVERT_COLUMNS_SQL,
   parseStatsMessages, timeoutFromFlag, parseInsertRows, sqlFromArgs, withPositionalTable,
   sqlCode, readOnlyProblem, execProblem, execConnProblem,
   stripSqlNoise, analyzeReadOnlySql, nonProdWriteRefusal, splitDdlBatches, execJsonDocument,
