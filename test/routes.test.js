@@ -50,19 +50,19 @@ test('parseEnv: _ROUTES rides on the connection and never becomes a connection o
 });
 
 test('parseEnv: a bad _ROUTES is kept as an error, never thrown while reading the file', () => {
-  const conns = parseEnv('M=Data Source=s;Initial Catalog=d;User Id=u;Password=p\nM_ROUTES=nonsense');
+  const conns = parseEnv('M=Data Source=s;Initial Catalog=d;User Id=u;Password=p;\nM_ROUTES=nonsense');
   assert.match(conns.M.routesError, /M_ROUTES: "nonsense" is not/);
   assert.strictEqual(conns.M.routes, undefined);
 });
 
 test('parseEnv: a prod-looking routed database makes the whole connection prod (and read-only)', () => {
-  const conns = parseEnv('M=Data Source=s;Initial Catalog=app_hml;User Id=u;Password=p\nM_ROUTES=tenant4:app_prd_b');
+  const conns = parseEnv('M=Data Source=s;Initial Catalog=app_hml;User Id=u;Password=p;\nM_ROUTES=tenant4:app_prd_b');
   assert.strictEqual(conns.M.prod, true);
   assert.strictEqual(conns.M.readonly, true);
 });
 
 test('parseEnv: explicit _PROD/_READONLY still win over the routed inference', () => {
-  const conns = parseEnv('M=Data Source=s;Initial Catalog=d;User Id=u;Password=p\nM_ROUTES=tenant4:app_prd_b\nM_PROD=false\nM_READONLY=false');
+  const conns = parseEnv('M=Data Source=s;Initial Catalog=d;User Id=u;Password=p;\nM_ROUTES=tenant4:app_prd_b\nM_PROD=false\nM_READONLY=false');
   assert.strictEqual(conns.M.prod, false);
   assert.strictEqual(conns.M.readonly, false);
 });
