@@ -663,6 +663,19 @@ test('CLI select: SELECT ... INTO through --columns is refused before connecting
   assert.match(r.err, /--columns is pasted into the SQL/);
 });
 
+test('CLI ddl: inline DDL and --file together are refused before connecting', () => {
+  const r = runCli(['ddl', 'FAKEDEV', 'CREATE TABLE sch.A (Id int)', '--file', 'missing-on-purpose.sql']);
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /Pass the SQL inline OR --file, not both/);
+  assert.doesNotMatch(r.err, /fake-dev\.invalid|ENOTFOUND|getaddrinfo|Could not read/);
+});
+
+test('CLI ddl: --file without a path is refused, not read as "true"', () => {
+  const r = runCli(['ddl', 'FAKEDEV', '--file']);
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /--file needs a path: ddl/);
+});
+
 test('CLI exec: --out without a path is refused before connecting', () => {
   const r = runCli(['exec', 'FAKEDEV', 'EXEC tenant1.usp_X @a = 1', '--out']);
   assert.strictEqual(r.code, 1);

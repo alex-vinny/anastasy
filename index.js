@@ -65,7 +65,7 @@
  *   those schemas to their own database (same credentials); any other schema stays in Initial Catalog.
  *   The table's schema (select/count/describe/insert/update/delete) or the schemas named in the SQL
  *   (query/exec/ddl; --schema when the SQL names none) pick the database; SQL naming tenants of two
- *   databases is refused. schemas and catalog cover every database; revert checks the database.
+ *   databases is refused. schemas and catalog cover every database; revert checks the server and database.
  *   joins    <conn> <table>                Join columns of a table: declared FKs + equalities seen in reads
  *   history  [<conn>] [--table T] [--grep text] [--failed] [--top N] [--raw]
  *                                          Reads as fingerprints (literals shown as ?); --raw shows the last
@@ -367,6 +367,7 @@ function db() {
       ts           TEXT,
       connection   TEXT,
       database     TEXT,
+      server       TEXT,
       schema       TEXT,
       "table"      TEXT,
       pk           TEXT,
@@ -405,9 +406,16 @@ function db() {
       created_at TEXT
     );
   `);
+  ensureJournalServer(_db);
   ctx.initContextSchema(_db);
   purgeExpiredOnOpen(_db);
   return _db;
+}
+
+// A journal created before entries recorded their server gets the column; its old rows keep NULL there.
+function ensureJournalServer(d) {
+  const cols = d.prepare('PRAGMA table_info(journal)').all();
+  if (!cols.some(c => c.name === 'server')) d.exec('ALTER TABLE journal ADD COLUMN server TEXT');
 }
 
 // Expired rows leave as the database opens: result_cache holds the real rows of a query and
@@ -634,16 +642,29 @@ function resolveRoute(c, { schemas = [], fallback } = {}) {
 }
 
 /**
+ * Pure: a server name as a comparison key — case-insensitive, without the `tcp:` prefix and the
+ * default port, so `tcp:Host,1433` and `host` are the same server.
+ */
+function serverKey(server) {
+  return String(server == null ? '' : server).trim().toLowerCase().replace(/^tcp:/, '').replace(/,\s*1433$/, '');
+}
+
+/**
  * Pure: why a journal entry must not be reverted through `route` — the change was made in another
- * database (entry.database is recorded at write time). null when it is safe, or when the entry is
- * old enough not to carry the database.
+ * database or on another server (both recorded at write time). null when it is safe. An entry that
+ * does not carry the server (written before dbq recorded it) is checked by database only, and one
+ * without the database is not checked at all.
  */
 function revertDatabaseProblem(entry, route) {
   if (!entry || !entry.database || !route || !route.database) return null;
-  if (String(entry.database).toLowerCase() === String(route.database).toLowerCase()) return null;
-  return `Entry #${entry.seq} was made in database "${entry.database}", but ${entry.connection} now sends `
-    + `schema "${entry.schema}" to "${route.database}". Revert refused: fix the connection (Initial Catalog / `
-    + `${entry.connection}_ROUTES) so the schema points at "${entry.database}" again, then revert.`;
+  const sameDb = String(entry.database).toLowerCase() === String(route.database).toLowerCase();
+  const sameServer = !entry.server || !route.server || serverKey(entry.server) === serverKey(route.server);
+  if (sameDb && sameServer) return null;
+  const where = (server, database) => (server && !sameServer ? `${server}/${database}` : database);
+  const made = where(entry.server, entry.database);
+  return `Entry #${entry.seq} was made in ${sameServer ? 'database ' : ''}"${made}", but ${entry.connection} now sends `
+    + `schema "${entry.schema}" to "${where(route.server, route.database)}". Revert refused: fix the connection `
+    + `(Data Source / Initial Catalog / ${entry.connection}_ROUTES) so the schema points at "${made}" again, then revert.`;
 }
 
 /** resolveRoute for the CLI: fails with the usual ERROR line, and says on stderr where a routed call goes. */
@@ -883,9 +904,9 @@ function nextSeq() {
 function writeJournalEntry(entry) {
   const gz = gzipSync(Buffer.from(JSON.stringify(entry.undo || {})));
   db().prepare(`INSERT INTO journal
-    (seq,id,ts,connection,database,schema,"table",pk,op,statement,affected,where_clause,set_json,values_json,undo_kind,snapshot_gz,reverted,reverted_at)
-    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL)`).run(
-    entry.seq, entry.id, entry.timestamp, entry.connection, entry.database ?? null,
+    (seq,id,ts,connection,database,server,schema,"table",pk,op,statement,affected,where_clause,set_json,values_json,undo_kind,snapshot_gz,reverted,reverted_at)
+    VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,0,NULL)`).run(
+    entry.seq, entry.id, entry.timestamp, entry.connection, entry.database ?? null, entry.server ?? null,
     entry.schema, entry.table, entry.pk, entry.op, entry.statement ?? null, entry.affected ?? 0,
     entry.where ?? null, entry.set ? JSON.stringify(entry.set) : null,
     entry.values ? JSON.stringify(entry.values) : null, entry.undo.kind, gz);
@@ -894,7 +915,7 @@ function writeJournalEntry(entry) {
 function rowToEntry(row) {
   const undo = JSON.parse(gunzipSync(Buffer.from(row.snapshot_gz)).toString('utf8'));
   return {
-    seq: row.seq, id: row.id, timestamp: row.ts, connection: row.connection, database: row.database,
+    seq: row.seq, id: row.id, timestamp: row.ts, connection: row.connection, database: row.database, server: row.server ?? undefined,
     op: row.op, schema: row.schema, table: row.table, pk: row.pk, statement: row.statement,
     affected: row.affected, where: row.where_clause,
     set: row.set_json ? JSON.parse(row.set_json) : undefined,
@@ -1895,6 +1916,7 @@ async function cmdUpdate(connName, flags) {
       timestamp: nowIso(),
       connection: connName,
       database: route.database,
+      server: route.server,
       op: 'update',
       schema, table, pk,
       statement: updSql,
@@ -1954,6 +1976,7 @@ async function cmdDelete(connName, flags) {
       timestamp: nowIso(),
       connection: connName,
       database: route.database,
+      server: route.server,
       op: 'delete',
       schema, table, pk,
       statement: delSql,
@@ -2037,6 +2060,7 @@ async function cmdInsert(connName, flags) {
       timestamp: nowIso(),
       connection: connName,
       database: route.database,
+      server: route.server,
       op: 'insert',
       schema, table, pk,
       statement: insSql,
@@ -2152,14 +2176,10 @@ async function cmdExec(connName, inlineSql, flags) {
 async function cmdDdl(connName, stmtText, flags) {
   assertDdlAllowed(connName);
 
-  let text = stmtText;
-  if (flags.file) {
-    try { text = fs.readFileSync(flags.file, 'utf8'); }
-    catch (e) { fail('Could not read --file: ' + e.message); }
-  }
-  if (!text || !text.trim()) {
-    fail('Provide the DDL: ddl <conn> "CREATE TABLE ..." or --file <file.sql>');
-  }
+  let text;
+  try { text = sqlFromArgs(stmtText, flags.file, 'ddl <conn> "CREATE TABLE ..." | --file <a.sql>'); }
+  catch (e) { fail(e.message); }
+  if (!text.trim()) fail('Provide the DDL: ddl <conn> "CREATE TABLE ..." | --file <a.sql>');
 
   const batches = splitDdlBatches(text);
   if (batches.length === 0) fail('No statement found.');
@@ -2190,6 +2210,7 @@ async function cmdDdl(connName, stmtText, flags) {
       timestamp: nowIso(),
       connection: connName,
       database: route.database,
+      server: route.server,
       op: 'ddl',
       schema: flags.schema || '-', table: '-', pk: '-',
       statement: text,
@@ -2385,6 +2406,9 @@ async function cmdRevert(id, flags) {
   const route = routeFor(entry.connection, [entry.schema]);
   const problem = entry.undo && entry.undo.kind !== 'none' ? revertDatabaseProblem(entry, route) : null;
   if (problem) fail(problem);
+  if (entry.undo && entry.undo.kind !== 'none' && entry.database && !entry.server) {
+    console.error(`-- entry #${entry.seq} predates server tracking: only the database name ("${entry.database}") was checked`);
+  }
   const pool = await getPool(entry.connection, undefined, route);
   const tx = new sql.Transaction(pool);
   try {
@@ -2552,5 +2576,5 @@ module.exports = {
   stripSqlNoise, analyzeReadOnlySql, nonProdWriteRefusal, splitDdlBatches, execJsonDocument,
   DEFAULT_SCHEMA, DEFAULT_TOP, MAX_TOP, KNOWN_FLAGS,
   migrateLegacyDb, resolveStateDir, moveFile,
-  parseRoutes, targetOf, routeTargets, schemaBelongs, qualifiersInSql, resolveRoute, revertDatabaseProblem,
+  parseRoutes, targetOf, routeTargets, schemaBelongs, qualifiersInSql, resolveRoute, revertDatabaseProblem, serverKey,
 };
