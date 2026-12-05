@@ -14,7 +14,7 @@ const path = require('node:path');
 
 const {
   parseEnv, parseRoutes, targetOf, routeTargets, schemaBelongs, qualifiersInSql, resolveRoute,
-  revertDatabaseProblem, KNOWN_FLAGS,
+  revertDatabaseProblem, serverKey, KNOWN_FLAGS,
 } = require('../index.js');
 
 const BASE = { server: 'srv-a', database: 'app_a' };
@@ -163,13 +163,37 @@ test('revertDatabaseProblem: an entry written before the database was recorded i
   assert.strictEqual(revertDatabaseProblem({ seq: 1, schema: 's' }, { database: 'x' }), null);
 });
 
+test('revertDatabaseProblem: same database name on another server → refusal naming both servers', () => {
+  const entry = { seq: 9, connection: 'M', schema: 'tenant4', server: 'host-a.invalid', database: 'app_b' };
+  assert.match(revertDatabaseProblem(entry, { server: 'host-b.invalid', database: 'app_b' }),
+    /#9 was made in "host-a\.invalid\/app_b", but M now sends schema "tenant4" to "host-b\.invalid\/app_b"\. Revert refused/);
+});
+
+test('revertDatabaseProblem: the server is compared without case, tcp: prefix or default port', () => {
+  const entry = { seq: 9, connection: 'M', schema: 's', server: 'tcp:Host-A.invalid,1433', database: 'app_b' };
+  assert.strictEqual(revertDatabaseProblem(entry, { server: 'host-a.invalid', database: 'APP_B' }), null);
+  assert.ok(revertDatabaseProblem(entry, { server: 'host-a.invalid,1444', database: 'app_b' }));
+});
+
+test('revertDatabaseProblem: an entry written before the server was recorded is checked by database only', () => {
+  const entry = { seq: 3, connection: 'M', schema: 's', database: 'app_b' };
+  assert.strictEqual(revertDatabaseProblem(entry, { server: 'host-b.invalid', database: 'app_b' }), null);
+  assert.ok(revertDatabaseProblem(entry, { server: 'host-b.invalid', database: 'app_a' }));
+});
+
+test('serverKey: case, tcp: and the default port do not make another server', () => {
+  assert.strictEqual(serverKey('tcp:SRV.example.invalid,1433'), 'srv.example.invalid');
+  assert.strictEqual(serverKey('srv.example.invalid,1444'), 'srv.example.invalid,1444');
+  assert.strictEqual(serverKey(undefined), '');
+});
+
 test('KNOWN_FLAGS: --schema stays a known flag (query/exec/ddl use it to pick a routed tenant)', () => {
   assert.ok(KNOWN_FLAGS.has('schema'));
 });
 
 // ── CLI against fake servers ─────────────────────────────────────────────────
 // Each database on its own unresolvable host: the connection error names the host that was tried.
-function runCli(args, extraEnv = []) {
+function runCli(args, extraEnv = [], { before, after } = {}) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'dbq-routes-'));
   const envFile = path.join(dir, '.env');
   fs.writeFileSync(envFile, [
@@ -185,7 +209,9 @@ function runCli(args, extraEnv = []) {
   const env = { ...process.env, DBQ_ENV_FILE: envFile, DBQ_DB_FILE: path.join(dir, 'dbq.sqlite'), DBQ_STATE_DIR: path.join(dir, 'estado') };
   delete env.DBQ_JOURNAL_DAYS;
   try {
+    if (before) before(env.DBQ_DB_FILE);
     const r = spawnSync(process.execPath, [path.join(__dirname, '..', 'index.js'), ...args], { env, encoding: 'utf8', timeout: 60000 });
+    if (after) after(env.DBQ_DB_FILE);
     return { code: r.status, out: r.stdout, err: r.stderr };
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -266,6 +292,45 @@ test('CLI exec: EXEC of a routed tenant\'s procedure goes to that database', () 
   const r = runCli(['exec', 'MULTI', 'EXEC tenant13.usp_X @a = 1']);
   assert.match(r.err, /-- MULTI: tenant13 → host-c\.invalid\/app_c/);
   assert.match(r.err, /host-c\.invalid/);
+});
+
+// A journal row as dbq writes it; `withServer` false builds the table as it was before the server column.
+function seedJournal(dbFile, { withServer, server = null }) {
+  const { DatabaseSync } = require('node:sqlite');
+  const { gzipSync } = require('node:zlib');
+  const d = new DatabaseSync(dbFile);
+  d.exec(`CREATE TABLE journal (seq INTEGER PRIMARY KEY, id TEXT, ts TEXT, connection TEXT, database TEXT,
+    ${withServer ? 'server TEXT,' : ''} schema TEXT, "table" TEXT, pk TEXT, op TEXT, statement TEXT, affected INTEGER,
+    where_clause TEXT, set_json TEXT, values_json TEXT, undo_kind TEXT, snapshot_gz BLOB, reverted INTEGER DEFAULT 0, reverted_at TEXT)`);
+  const undo = { kind: 'restore', rows: [{ Id: 1, Name: 'old' }] };
+  const cols = 'seq,id,ts,connection,database,' + (withServer ? 'server,' : '') + 'schema,"table",pk,op,affected,undo_kind,snapshot_gz';
+  const vals = [1, 'u1', new Date().toISOString(), 'MULTI', 'app_b', ...(withServer ? [server] : []),
+    'tenant4', 'Client', 'Id', 'update', 1, 'restore', gzipSync(Buffer.from(JSON.stringify(undo)))];
+  d.prepare(`INSERT INTO journal (${cols}) VALUES (${vals.map(() => '?').join(',')})`).run(...vals);
+  d.close();
+}
+
+test('CLI revert: same database name on another server is refused before connecting', () => {
+  const r = runCli(['revert', '1'], [], { before: (f) => seedJournal(f, { withServer: true, server: 'host-x.invalid' }) });
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /made in "host-x\.invalid\/app_b", but MULTI now sends schema "tenant4" to "host-b\.invalid\/app_b"\. Revert refused/);
+  assert.doesNotMatch(r.err, /ENOTFOUND|getaddrinfo/);
+});
+
+test('CLI revert: a journal from before server tracking gains the column, and its entry is checked by database only', () => {
+  let cols = [];
+  const r = runCli(['revert', '1'], [], {
+    before: (f) => seedJournal(f, { withServer: false }),
+    after: (f) => {
+      const { DatabaseSync } = require('node:sqlite');
+      const d = new DatabaseSync(f);
+      cols = d.prepare('PRAGMA table_info(journal)').all().map(c => c.name);
+      d.close();
+    },
+  });
+  assert.match(r.err, /entry #1 predates server tracking: only the database name \("app_b"\) was checked/);
+  assert.match(r.err, /host-b\.invalid/); // it went on to connect to the routed server
+  assert.ok(cols.includes('server'));
 });
 
 test('CLI: a connection without routes behaves exactly as before (no route line)', () => {
