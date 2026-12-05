@@ -33,7 +33,8 @@ table name comes back with the closest real one instead of a bare SQL error.
 - **Dry run unless you say `--yes`.** You see the SQL, the affected count and the snapshot first.
   Unknown flags abort the run, so a typo can't turn a dry run into a write or drop a `--where`.
 - **Guard rails that fail closed.** `query` accepts only reads and inspects every token of the
-  batch (no `EXEC`, DML, `SELECT INTO`, dynamic SQL…). Read-only connections refuse the mutation
+  batch (no `EXEC`, DML, `SELECT INTO`, dynamic SQL…), and the same check covers every `--where`
+  and `--columns` dbq pastes into the SQL it builds. Read-only connections refuse the mutation
   commands, production needs `--force-prod`, DDL runs only outside production, and `exec` runs a
   procedure inside a transaction that is always rolled back. [Safety](docs/safety.md)
 - **It remembers.** The catalog (tables, columns, keys, FKs, descriptions), every read as a

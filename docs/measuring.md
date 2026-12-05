@@ -33,9 +33,9 @@ dbq exec DEV "EXEC tenant1.usp_Report @Id = 1" --out ./report.json      # every 
   `#temp` tables (or to real ones, by accident) leaves nothing behind. Every result set is printed.
 - If the procedure ends the transaction itself (`COMMIT`/`ROLLBACK` inside it), dbq cannot roll back
   and the command **fails**, saying its writes are permanent.
-- Refused on a PROD connection that is not read-only (`<CONN>_READONLY=false`; no override). A read-only
-  connection is allowed. With a reader user the server refuses writes anyway; a prod connection is also
-  read-only by inference when its user can write, and then the rollback is the only protection.
+- Refused on a PROD connection (no override) unless something says its user cannot write: a *reader*
+  user, or `<CONN>_READONLY=true`. The read-only flag a prod connection gets by inference alone does not
+  count, since its user may still write and one `COMMIT` inside the procedure would make that permanent.
 - Before running a procedure that can loop (a `WHILE` over input), check the input: the rollback undoes
   writes, not the CPU a loop burns on a shared database until `--timeout`.
 - `--format json` prints one document for all result sets (each capped by `--top`; a cut set is listed in
