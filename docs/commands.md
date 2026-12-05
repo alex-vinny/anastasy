@@ -44,7 +44,7 @@ node index.js revert-last
 | `insert <conn> --table T [--schema s] --values '{json}' [--pk Id]` | insert (records inserted PKs). `--values '[{..},{..}]'` or `--values-file rows.json` (JSON array) inserts every row in one transaction and **one** journal entry; `revert` deletes them all |
 | `update <conn> --table T [--schema s] --set '{json}' --where "..." [--pk Id]` | update (snapshots prior rows) |
 | `delete <conn> --table T [--schema s] --where "..." [--pk Id]` | delete (snapshots removed rows) |
-| `ddl <conn> "<CREATE/ALTER/DROP ...>" \| --file <a.sql>` | DDL (dev/hml only) `[--yes] [--no-tx]` |
+| `ddl <conn> "<CREATE/ALTER/DROP ...>" \| --file <a.sql>` | DDL (dev/hml only) `[--yes] [--no-tx]`; `--file` batches split on `GO`; inline and `--file` together are refused |
 | `exec <conn> "EXEC schema.Proc ..." \| --file <a.sql>` | one procedure call in a transaction that is always rolled back; `[--stats] [--format json] [--out file]` (see [Measuring a procedure](measuring.md#measuring-a-procedure-exec)) |
 | `log [--all] [--top N]` | the newest N mutations (default 50, oldest first); `--all` includes reverted ones |
 | `show <id> [--full]` | detail one entry (`--full` shows the snapshot) |

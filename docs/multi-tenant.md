@@ -60,7 +60,8 @@ APP_ROUTES=tenant4:app_b, tenant5:app_b, tenant13:server-c/app_c
   of a routed tenant left in `Initial Catalog` is not listed as the tenant. `schemas` also reports a
   route whose schema does not exist in its database. `find`, `context` and the failure hints work on
   the merged catalog.
-- The journal records the database of every change, and **`revert` refuses** when the connection now
-  sends that schema somewhere else (an edited `_ROUTES` or `Initial Catalog`).
+- The journal records the server and database of every change, and **`revert` refuses** when the
+  connection now sends that schema somewhere else (an edited `_ROUTES`, `Initial Catalog` or `Data Source`),
+  even to a database with the same name on another server ([How revert works](revert-and-journal.md#how-revert-works)).
 - A prod-looking routed database makes the connection prod (and read-only) unless `_PROD` /
   `_READONLY` say otherwise. `connections.json` takes the same text in a `"routes"` field.

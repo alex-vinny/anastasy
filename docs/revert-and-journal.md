@@ -13,6 +13,12 @@
 
 Each mutation runs in a transaction, so the snapshot and the change are atomic.
 
+Every entry also records the server and database the change was made in. `revert` goes back there or
+refuses: when the connection now sends that schema to another database, or to a database with the same name
+on another server (an edited `Data Source`, `Initial Catalog` or `_ROUTES`), it stops before connecting.
+Server names are compared without case, a `tcp:` prefix or the default port `,1433`. An entry written before
+dbq recorded the server is checked by database name only, and `revert` says so on stderr.
+
 The snapshot holds whole rows, so it also carries columns SQL Server will not take in an `UPDATE SET` or an
 `INSERT` column list: computed columns, `rowversion` and the `GENERATED ALWAYS` period columns of a temporal
 table. `revert` reads them from `sys.columns`, leaves them out, and names them on stderr (`-- not written back

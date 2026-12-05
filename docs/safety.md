@@ -25,4 +25,7 @@
 - `ddl` runs only on **non-prod write** connections (dev/hml). It is **blocked
   in prod** (prod DDL goes through the migrations pipeline) and is **not
   revertible** by the journal — only the text is recorded, for audit. Supports
-  `--file <a.sql>` (batches split on `GO`) and `--no-tx` for non-transactional DDL.
+  `--file <a.sql>` (batches split on `GO`; inline DDL and `--file` together are refused) and `--no-tx`
+  for non-transactional DDL.
+- `revert` goes back to the server and database the change was made in, or refuses before connecting
+  ([How revert works](revert-and-journal.md#how-revert-works)).
