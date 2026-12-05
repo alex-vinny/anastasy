@@ -406,10 +406,60 @@ test('execProblem: refuses anything that is not a single procedure call', () => 
   assert.match(execProblem("EXEC sp_executesql N'DELETE FROM t'"), /dynamic SQL/);
 });
 
-test('execConnProblem: PROD with write rights is refused; reader user and nonprod pass', () => {
+test('execConnProblem: PROD runs exec only with a reader user or a declared read-only flag', () => {
   assert.match(execConnProblem({ prod: true, readonly: false }), /PRODUCTION/);
-  assert.strictEqual(execConnProblem({ prod: true, readonly: true }), null);
+  assert.strictEqual(execConnProblem({ prod: true, readonly: true, readonlyFrom: 'user' }), null);
+  assert.strictEqual(execConnProblem({ prod: true, readonly: true, readonlyFrom: 'flag' }), null);
   assert.strictEqual(execConnProblem({ prod: false, readonly: false }), null);
+});
+
+test('execConnProblem: read-only inferred only from the prod name does not let exec run', () => {
+  assert.match(execConnProblem({ prod: true, readonly: true, readonlyFrom: 'prod' }), /PRODUCTION/);
+});
+
+test('parseEnv: readonlyFrom says why a connection is read-only', () => {
+  const conns = parseEnv([
+    'PRDW=Data Source=s;Initial Catalog=app_prd;User Id=app_writer;Password=p',
+    'PRDR=Data Source=s;Initial Catalog=app_prd;User Id=app_reader;Password=p',
+    'PRDF=Data Source=s;Initial Catalog=app_prd;User Id=app_writer;Password=p',
+    'PRDF_READONLY=true',
+    'DEVW=Data Source=s;Initial Catalog=app_dev;User Id=app_writer;Password=p',
+  ].join('\n'));
+  assert.strictEqual(conns.PRDW.readonlyFrom, 'prod');
+  assert.strictEqual(conns.PRDR.readonlyFrom, 'user');
+  assert.strictEqual(conns.PRDF.readonlyFrom, 'flag');
+  assert.strictEqual(conns.DEVW.readonly, false);
+  assert.strictEqual(conns.DEVW.readonlyFrom, undefined);
+  assert.match(execConnProblem(conns.PRDW), /PRODUCTION/);
+  assert.strictEqual(execConnProblem(conns.PRDR), null);
+});
+
+// ── fragmentProblem / quoteIdent: values dbq pastes into the SQL it builds ───
+const { fragmentProblem, quoteIdent } = require('../index.js');
+
+test('fragmentProblem: plain filters and column lists pass', () => {
+  assert.strictEqual(fragmentProblem('where', undefined), null);
+  assert.strictEqual(fragmentProblem('where', "Id = 123 AND Name LIKE 'a;b%'"), null);
+  assert.strictEqual(fragmentProblem('where', 'Status IN (SELECT Id FROM sch.Status WHERE Active = 1)'), null);
+  assert.strictEqual(fragmentProblem('where', '[Drop] = 1 -- the column is named Drop'), null);
+  assert.strictEqual(fragmentProblem('columns', 'Id, Name, [Delete], COUNT(*) OVER () AS n'), null);
+});
+
+test('fragmentProblem: a second statement or a write is refused', () => {
+  assert.match(fragmentProblem('where', '1=1; DROP TABLE x'), /";" ends the statement/);
+  assert.match(fragmentProblem('where', '1=1\nDROP TABLE x'), /DROP/i);
+  assert.match(fragmentProblem('where', "1=1; EXEC sp_executesql N'DELETE FROM t'"), /";"/);
+  assert.match(fragmentProblem('where', '1=1 --\n; DELETE FROM t'), /";"/);
+  assert.match(fragmentProblem('columns', '* INTO sch.Copy'), /INTO/i);
+  assert.match(fragmentProblem('columns', '1 FROM t; UPDATE t SET a = 1 --'), /";"/);
+  assert.match(fragmentProblem('where', "Name = 'open"), /unterminated/);
+  assert.match(fragmentProblem('where', true), /needs a value/);
+});
+
+test('quoteIdent: a ] in a name is doubled, so it cannot close the bracket', () => {
+  assert.strictEqual(quoteIdent('Widget'), '[Widget]');
+  assert.strictEqual(quoteIdent('x]; DROP TABLE y; --'), '[x]]; DROP TABLE y; --]');
+  assert.strictEqual(qual('tenant1', 'a]b'), '[tenant1].[a]]b]');
 });
 
 test('sqlCode: blanks literals (with escaped quotes), comments and brackets', () => {
@@ -569,6 +619,7 @@ function runCli(args) {
     'FAKEPRDW_PROD=true',
     'FAKEPRDW_READONLY=false',
     'FAKEDEV=Data Source=fake-dev.invalid;Initial Catalog=appdev;User Id=w;Password=x',
+    'FAKEPRDI=Data Source=fake-prd.invalid;Initial Catalog=appprd;User Id=app_writer;Password=x',
   ].join('\n'));
   // A temporary dbq.sqlite and state folder: the journal expires by itself now (3 days by default), and a
   // test run must never open, let alone prune, the real one. The runner's retention setting stays out.
@@ -586,8 +637,30 @@ function runCli(args) {
 test('CLI exec: a production connection with write rights is refused before connecting', () => {
   const r = runCli(['exec', 'FAKEPRDW', 'EXEC tenant1.usp_X @a = 1']);
   assert.strictEqual(r.code, 1);
-  assert.match(r.err, /PRODUCTION with write rights/);
+  assert.match(r.err, /PRODUCTION and nothing says its user cannot write/);
   assert.doesNotMatch(r.err, /fake\.invalid|ENOTFOUND|getaddrinfo/);
+});
+
+test('CLI exec: a prod connection read-only only by inference is refused before connecting', () => {
+  const r = runCli(['exec', 'FAKEPRDI', 'EXEC tenant1.usp_X @a = 1']);
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /PRODUCTION and nothing says its user cannot write/);
+  assert.doesNotMatch(r.err, /fake-prd\.invalid|ENOTFOUND|getaddrinfo/);
+});
+
+for (const [cmd, extra] of [['select', []], ['count', []], ['update', ['--set', '{"Name":"x"}']], ['delete', []]]) {
+  test(`CLI ${cmd}: a second statement in --where is refused before connecting`, () => {
+    const r = runCli([cmd, 'FAKEDEV', '--table', 'Widget', '--where', '1=1; DROP TABLE x', ...extra]);
+    assert.strictEqual(r.code, 1);
+    assert.match(r.err, /--where is pasted into the SQL/);
+    assert.doesNotMatch(r.err, /fake-dev\.invalid|ENOTFOUND|getaddrinfo/);
+  });
+}
+
+test('CLI select: SELECT ... INTO through --columns is refused before connecting', () => {
+  const r = runCli(['select', 'FAKEDEV', '--table', 'Widget', '--columns', '* INTO sch.Copy']);
+  assert.strictEqual(r.code, 1);
+  assert.match(r.err, /--columns is pasted into the SQL/);
 });
 
 test('CLI exec: --out without a path is refused before connecting', () => {
