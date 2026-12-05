@@ -35,7 +35,7 @@
  *   ddl      <conn> "<CREATE/ALTER/DROP ...>" | --file <a.sql>   DDL (dev/hml only) [--yes] [--no-tx]
  *   exec     <conn> "EXEC schema.Proc ..." | --file <a.sql>   One procedure call in a transaction that is
  *                                          ALWAYS rolled back; prints every result set [--stats].
- *                                          Refused on PROD write connections (reader user is fine).
+ *                                          Refused on PROD unless a reader user or <CONN>_READONLY=true.
  *                                          [--format table|json] json = {"resultSets":[[...],...]} (one document)
  *                                          [--out file] the whole json document, no --top cap; stdout gets counts
  *   log [--all] [--top N]                  The mutation history, newest N (default 50); --all includes reverted
@@ -482,6 +482,9 @@ function parseEnv(text) {
     const prodFlag = raw[key + '_PROD'];
     p.prod = prodFlag !== undefined ? /^(true|1|yes)$/i.test(prodFlag) : looksProd;
     p.readonly = roFlag !== undefined ? /^(true|1|yes)$/i.test(roFlag) : (isReader || p.prod);
+    // Why it is read-only: declared, a reader user, or only because it is prod. The last one says
+    // nothing about the user's rights, so `exec` does not trust it.
+    p.readonlyFrom = !p.readonly ? undefined : roFlag !== undefined ? 'flag' : isReader ? 'user' : 'prod';
     p.desc = (raw[key + '_DESC'] || '').trim() || undefined;
     // A schema here is a TENANT, so the right default is per-connection, not global.
     p.schema = (raw[key + '_SCHEMA'] || '').trim() || undefined;
@@ -988,7 +991,9 @@ function fail(msg) { console.error('ERROR: ' + msg); process.exit(1); }
 // passing `--table tenant1.Contract` got `[sch].[tenant1.Contract]` — one broken identifier
 // rather than a two-part name, and SQL Server then complains about the *table*, which
 // sends you looking in the wrong place. splitTarget() resolves that before we get here.
-function qual(schema, table) { return `[${schema}].[${table}]`; }
+// A delimited identifier: a ] inside the name is doubled, so a name can never close the bracket early.
+function quoteIdent(name) { return `[${String(name).replace(/]/g, ']]')}]`; }
+function qual(schema, table) { return `${quoteIdent(schema)}.${quoteIdent(table)}`; }
 
 // Split a possibly-qualified table name. `tenant1.Contract` -> { schema: 'tenant1', table: 'Contract' };
 // `[tenant1].[Contract]` likewise. An unqualified name keeps the caller's schema.
@@ -1114,7 +1119,7 @@ function revertColumns(row, info, { kind, pk }) {
 // lasts only until that call returns: SET IDENTITY_INSERT sent as its own query was already OFF when the
 // INSERT ran ("Cannot insert explicit value for identity column"), so the SET goes in the same text.
 function reinsertSql(qualName, cols, names, identity) {
-  const ins = `INSERT INTO ${qualName} (${cols.map(c => `[${c}]`).join(', ')}) VALUES (${cols.map(c => `@${names[c]}`).join(', ')});`;
+  const ins = `INSERT INTO ${qualName} (${cols.map(quoteIdent).join(', ')}) VALUES (${cols.map(c => `@${names[c]}`).join(', ')});`;
   return identity ? `SET IDENTITY_INSERT ${qualName} ON; ${ins} SET IDENTITY_INSERT ${qualName} OFF;` : ins;
 }
 
@@ -1480,6 +1485,37 @@ function ensureSelectOnly(text) {
 }
 
 /**
+ * Pure: why a --where / --columns value cannot go into the statement dbq builds, or null. The value is
+ * pasted into the SQL of select, count, update and delete, so it must stay part of one read: no ";",
+ * and nothing the `query` guard refuses (EXEC, DML, SELECT ... INTO, DDL, ...). Without this a
+ * read-only connection whose user can write would run `--where "1=1; DROP TABLE x"`.
+ */
+function fragmentProblem(flag, value) {
+  if (value === undefined) return null;
+  if (value === true || String(value).trim() === '') return `--${flag} needs a value.`;
+  const text = String(value);
+  const problems = [];
+  let clean = null;
+  try { clean = stripSqlNoise(text); }
+  catch (e) { problems.push(`${e.message} — cannot check a value whose literals or comments do not close`); }
+  if (clean !== null) {
+    if (clean.includes(';')) problems.push('";" ends the statement — the value must be part of one statement');
+    const probe = flag === 'columns' ? `SELECT ${text} FROM t` : `SELECT 1 FROM t WHERE ${text}`;
+    problems.push(...analyzeReadOnlySql(probe).problems);
+  }
+  if (!problems.length) return null;
+  return `--${flag} is pasted into the SQL dbq builds, and this value was refused `
+    + '(comments, strings and [identifiers] were ignored):\n'
+    + problems.map(p => `  - ${p}`).join('\n')
+    + "\nUse 'dbq query' for a free read, or insert/update/delete for a journaled change.";
+}
+
+function ensureFragment(flag, value) {
+  const problem = fragmentProblem(flag, value);
+  if (problem) fail(problem);
+}
+
+/**
  * Pure: why `exec` must refuse this SQL, or null. One EXEC of a named procedure, nothing else:
  * no mutation keyword in the batch itself (what the procedure does inside is the rollback's job),
  * no second statement chained after it.
@@ -1503,15 +1539,16 @@ function execProblem(text) {
 
 /**
  * Pure: may `exec` run on this connection? A procedure can write, and the only undo is the rollback.
- * A PROD connection with write rights is refused with no override: one COMMIT inside the procedure
- * would make its writes permanent. A read-only connection (reader user) is allowed — the server
- * refuses any write anyway.
+ * A PROD connection is refused with no override unless something says its user cannot write: a reader
+ * user, or <CONN>_READONLY=true. One COMMIT inside the procedure would make its writes permanent. The
+ * read-only flag a prod connection gets by inference alone (readonlyFrom 'prod') does not count.
  */
 function execConnProblem(c) {
-  if (c.prod && !c.readonly) {
-    return `Connection is PRODUCTION with write rights. 'exec' is blocked there (no override); use a read-only connection or dev/hml.`;
-  }
-  return null;
+  if (!c.prod) return null;
+  if (c.readonly && c.readonlyFrom !== 'prod') return null;
+  return "Connection is PRODUCTION and nothing says its user cannot write (a reader user, or <CONN>_READONLY=true). "
+    + "'exec' is blocked there (no override): one COMMIT inside the procedure would make its writes permanent. "
+    + 'Use a reader connection or dev/hml.';
 }
 
 /**
@@ -1681,6 +1718,8 @@ async function cmdQueryWithStats(connName, queryText, flags, route) {
 }
 
 async function cmdSelect(connName, flags) {
+  ensureFragment('where', flags.where);
+  ensureFragment('columns', flags.columns);
   const { schema, table } = resolveTarget(connName, flags);
   const cols = flags.columns ? flags.columns : '*';
   const top = clampTop(flags.top || DEFAULT_TOP);
@@ -1704,6 +1743,7 @@ async function cmdSelect(connName, flags) {
 }
 
 async function cmdCount(connName, flags) {
+  ensureFragment('where', flags.where);
   const { schema, table } = resolveTarget(connName, flags);
   const where = flags.where ? `WHERE ${flags.where}` : '';
   const q = `SELECT COUNT(*) AS n FROM ${qual(schema, table)} ${where}`.trim();
@@ -1806,6 +1846,7 @@ async function cmdUpdate(connName, flags) {
   const { schema, table } = resolveTarget(connName, flags);
   const pk = flags.pk || 'Id';
   const where = flags.where || fail('--where required (prevents UPDATE without a filter)');
+  ensureFragment('where', where);
   const setObj = JSON.parse(flags.set || fail('--set \'{"col":value}\' required'));
 
   const route = routeFor(connName, [schema]);
@@ -1831,7 +1872,7 @@ async function cmdUpdate(connName, flags) {
     // 2) build SET
     const setReq = new sql.Request(tx);
     const setNames = bindParams(setReq, setObj, 'set');
-    const setClause = Object.keys(setObj).map(k => `[${k}] = @${setNames[k]}`).join(', ');
+    const setClause = Object.keys(setObj).map(k => `${quoteIdent(k)} = @${setNames[k]}`).join(', ');
     const updSql = `UPDATE ${qual(schema, table)} SET ${setClause} WHERE ${where}`;
 
     if (!flags.yes) {
@@ -1879,6 +1920,7 @@ async function cmdDelete(connName, flags) {
   const { schema, table } = resolveTarget(connName, flags);
   const pk = flags.pk || 'Id';
   const where = flags.where || fail('--where required (prevents DELETE without a filter)');
+  ensureFragment('where', where);
 
   const route = routeFor(connName, [schema]);
   const pool = await getPool(connName, undefined, route);
@@ -1959,11 +2001,11 @@ async function cmdInsert(connName, flags) {
   try { ({ values, rows } = parseInsertRows(valuesText)); } catch (e) { fail(e.message); }
 
   const insertSql = (row, names) => {
-    const colList = Object.keys(row).map(k => `[${k}]`).join(', ');
+    const colList = Object.keys(row).map(quoteIdent).join(', ');
     const valList = Object.keys(row).map(k => `@${names[k]}`).join(', ');
     // OUTPUT ... INTO @tbl (instead of a direct OUTPUT) to work on tables with triggers
     // (SQL Server forbids OUTPUT without INTO when a trigger is enabled).
-    return `DECLARE @ids TABLE ([pk] sql_variant); INSERT INTO ${qual(schema, table)} (${colList}) OUTPUT INSERTED.[${pk}] INTO @ids ([pk]) VALUES (${valList}); SELECT [pk] AS pk FROM @ids;`;
+    return `DECLARE @ids TABLE ([pk] sql_variant); INSERT INTO ${qual(schema, table)} (${colList}) OUTPUT INSERTED.${quoteIdent(pk)} INTO @ids ([pk]) VALUES (${valList}); SELECT [pk] AS pk FROM @ids;`;
   };
 
   const route = routeFor(connName, [schema]);
@@ -2367,8 +2409,8 @@ async function cmdRevert(id, flags) {
         if (!cols.length) continue;
         const names = bindParams(req, Object.fromEntries(cols.map(c => [c, row[c]])), 'r');
         req.input('pkval', row[pk]);
-        const setClause = cols.map(c => `[${c}] = @${names[c]}`).join(', ');
-        await req.query(`UPDATE ${qual(schema, table)} SET ${setClause} WHERE [${pk}] = @pkval`);
+        const setClause = cols.map(c => `${quoteIdent(c)} = @${names[c]}`).join(', ');
+        await req.query(`UPDATE ${qual(schema, table)} SET ${setClause} WHERE ${quoteIdent(pk)} = @pkval`);
       }
       console.log(`Revert update: ${entry.undo.rows.length} row(s) restored.`);
     } else if (entry.undo.kind === 'reinsert') {
@@ -2385,7 +2427,7 @@ async function cmdRevert(id, flags) {
       // INSERT: remove the inserted PKs
       const req = new sql.Request(tx);
       const list = entry.undo.pks.map((p, i) => { req.input('p' + i, p); return '@p' + i; }).join(', ');
-      const r = await req.query(`DELETE FROM ${qual(schema, table)} WHERE [${pk}] IN (${list})`);
+      const r = await req.query(`DELETE FROM ${qual(schema, table)} WHERE ${quoteIdent(pk)} IN (${list})`);
       console.log(`Revert insert: ${r.rowsAffected[0]} row(s) removed.`);
     } else if (entry.undo.kind === 'none') {
       await tx.rollback();
@@ -2506,7 +2548,7 @@ module.exports = {
   qual, splitTarget, resolveTarget, schemaFromEnvText,
   parseConnString, parseEnv, clampTop, ttlFromFlag, revertColumns, revertColumnInfo, reinsertSql, REVERT_COLUMNS_SQL,
   parseStatsMessages, timeoutFromFlag, parseInsertRows, sqlFromArgs, withPositionalTable,
-  sqlCode, readOnlyProblem, execProblem, execConnProblem,
+  sqlCode, readOnlyProblem, execProblem, execConnProblem, fragmentProblem, quoteIdent,
   stripSqlNoise, analyzeReadOnlySql, nonProdWriteRefusal, splitDdlBatches, execJsonDocument,
   DEFAULT_SCHEMA, DEFAULT_TOP, MAX_TOP, KNOWN_FLAGS,
   migrateLegacyDb, resolveStateDir, moveFile,
