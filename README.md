@@ -177,7 +177,7 @@ node scripts/pending-migrations.js --conn <CONN> --repo <path-to-clone> \
 
 Read output is compact by default (tuned for LLM context):
 
-- `--format table|tsv|jsonl|json|count` — default `table`; `count` prints just the number.
+- `--format table|tsv|jsonl|json|count` — default `table`; `count` prints just the number. In `json`, `jsonl` and `tsv`, stdout carries only the data (no rows: `[]` in `json`, nothing in the others); the row count and the truncation notice go to stderr, so `dbq query ... --format json | jq` parses.
 - **Fully-null columns are hidden** by default; use `--full` to show them.
 - `--top N` limits rows (default **50**, max **500**); truncation is reported.
 - On `query`/`select`, `--cache [ttl]` stores the result in `result_cache` (TTL

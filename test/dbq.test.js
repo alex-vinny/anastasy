@@ -832,3 +832,39 @@ test('CLI query: DECLARE + EXEC is refused before connecting', () => {
     assert.match(REVERT_COLUMNS_SQL, /OBJECT_ID\(@obj\)/);
   });
 }
+
+// ── renderRows: machine formats keep stdout parseable ───────────────────────
+const { renderRows } = require('../index.js');
+
+test('renderRows: json puts only the document on stdout, the row count goes to notes', () => {
+  const r = renderRows([{ a: 1, b: 'x' }], { format: 'json' });
+  assert.deepStrictEqual(r.out, ['[{"a":1,"b":"x"}]']);
+  assert.deepStrictEqual(r.notes, ['(1 row(s))']);
+  assert.deepStrictEqual(JSON.parse(r.out.join('\n')), [{ a: 1, b: 'x' }]);
+});
+
+test('renderRows: json with no rows is an empty array, not "(0 rows)"', () => {
+  const r = renderRows([], { format: 'json' });
+  assert.deepStrictEqual(r.out, ['[]']);
+  assert.deepStrictEqual(r.notes, ['(0 rows)']);
+});
+
+test('renderRows: jsonl and tsv keep the truncation notice off stdout', () => {
+  const rows = Array.from({ length: 3 }, (_, i) => ({ n: i }));
+  for (const format of ['jsonl', 'tsv']) {
+    const r = renderRows(rows, { format, top: '2' });
+    assert.ok(!r.out.some(l => /row\(s\)|truncated/.test(l)), format);
+    assert.ok(r.notes.some(l => /truncated at 2/.test(l)), format);
+  }
+});
+
+test('renderRows: table keeps the footer inline, as before', () => {
+  const r = renderRows([{ a: 1 }], {});
+  assert.strictEqual(r.notes.length, 0);
+  assert.strictEqual(r.out[r.out.length - 1], '(1 row(s))');
+  assert.deepStrictEqual(renderRows([], {}).out, ['(0 rows)']);
+});
+
+test('renderRows: count prints just the number', () => {
+  assert.deepStrictEqual(renderRows([{ a: 1 }, { a: 2 }], { format: 'count' }).out, ['2']);
+});

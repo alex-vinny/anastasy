@@ -1179,10 +1179,17 @@ function renderTable(rows, cols) {
 }
 
 // Prints a recordset compactly. opts.fromCache → append "cached".
-function printRows(rows, flags, opts = {}) {
+const MACHINE_FORMATS = new Set(['json', 'jsonl', 'tsv']);
+
+/**
+ * Pure: what printRows writes. `out` is the data; `notes` are the row count and truncation lines.
+ * In json/jsonl/tsv the notes go to stderr, so stdout parses as the format says.
+ */
+function renderRows(rows, flags, opts = {}) {
   const fmt = (flags.format || 'table').toLowerCase();
-  if (fmt === 'count') { console.log(rows ? rows.length : 0); return; }
-  if (!rows || rows.length === 0) { console.log('(0 rows)'); return; }
+  const machine = MACHINE_FORMATS.has(fmt);
+  if (fmt === 'count') return { out: [String(rows ? rows.length : 0)], notes: [], machine };
+  if (!rows || rows.length === 0) return { out: fmt === 'json' ? ['[]'] : (machine ? [] : ['(0 rows)']), notes: machine ? ['(0 rows)'] : [], machine };
 
   const cap = clampTop(flags.top || DEFAULT_TOP);
   const truncated = rows.length > cap;
@@ -1190,30 +1197,38 @@ function printRows(rows, flags, opts = {}) {
   const allCols = Object.keys(shown[0]).length;
   const cols = visibleColumns(shown, flags.full);
   const hidden = allCols - cols.length;
+  const out = [];
 
   if (fmt === 'tsv') {
-    console.log(cols.join('\t'));
-    for (const r of shown) console.log(cols.map(c => { const f = fmtVal(r[c]); return f === null ? '' : f; }).join('\t'));
+    out.push(cols.join('\t'));
+    for (const r of shown) out.push(cols.map(c => { const f = fmtVal(r[c]); return f === null ? '' : f; }).join('\t'));
   } else if (fmt === 'jsonl') {
     for (const r of shown) {
       const o = {};
       for (const c of cols) { const v = r[c]; if (v !== null && v !== undefined) o[c] = v instanceof Date ? v.toISOString() : v; }
-      console.log(JSON.stringify(o));
+      out.push(JSON.stringify(o));
     }
   } else if (fmt === 'json') {
-    if (flags.full) console.log(JSON.stringify(shown));
-    else console.log(JSON.stringify(shown.map(r => {
+    if (flags.full) out.push(JSON.stringify(shown));
+    else out.push(JSON.stringify(shown.map(r => {
       const o = {}; for (const c of cols) o[c] = r[c] instanceof Date ? r[c].toISOString() : r[c]; return o;
     })));
   } else {
-    console.log(renderTable(shown, cols));
+    out.push(renderTable(shown, cols));
   }
 
   const parts = [`${shown.length}${truncated ? ` of ${rows.length}` : ''} row(s)`];
   if (hidden > 0) parts.push(`${hidden} null column(s) hidden (use --full)`);
   if (opts.fromCache) parts.push('cached');
-  console.log(`(${parts.join(', ')})`);
-  if (truncated) console.log(`... truncated at ${cap}. use --top N (max ${MAX_TOP}), refine --where, or 'count'.`);
+  const notes = [`(${parts.join(', ')})`];
+  if (truncated) notes.push(`... truncated at ${cap}. use --top N (max ${MAX_TOP}), refine --where, or 'count'.`);
+  return machine ? { out, notes, machine } : { out: out.concat(notes), notes: [], machine };
+}
+
+function printRows(rows, flags, opts = {}) {
+  const { out, notes } = renderRows(rows, flags, opts);
+  for (const line of out) console.log(line);
+  for (const line of notes) console.error(line);
 }
 
 // ------------------------------------------------------------ commands ----
@@ -2574,7 +2589,7 @@ module.exports = {
   parseStatsMessages, timeoutFromFlag, parseInsertRows, sqlFromArgs, withPositionalTable,
   sqlCode, readOnlyProblem, execProblem, execConnProblem, fragmentProblem, quoteIdent,
   stripSqlNoise, analyzeReadOnlySql, nonProdWriteRefusal, splitDdlBatches, execJsonDocument,
-  DEFAULT_SCHEMA, DEFAULT_TOP, MAX_TOP, KNOWN_FLAGS,
+  DEFAULT_SCHEMA, DEFAULT_TOP, MAX_TOP, KNOWN_FLAGS, renderRows,
   migrateLegacyDb, resolveStateDir, moveFile,
   parseRoutes, targetOf, routeTargets, schemaBelongs, qualifiersInSql, resolveRoute, revertDatabaseProblem, serverKey,
 };
