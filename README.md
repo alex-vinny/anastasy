@@ -121,7 +121,7 @@ Database (sign-in, cached token from a non-TTY shell, silent renewal after expir
 |---|---|
 | `conns` | list configured connections and their flags |
 | `schemas <conn> [--table T]` | list the schemas this database actually has (with `--table`: which schemas hold that table) |
-| `query <conn> "<SELECT ...>" | --file <a.sql>` | read-only SQL (`SELECT`/`WITH`) — `--cache [ttl]` to memoize; `--stats` for reads and server time. `--file` sends a long query (a `VALUES` list, a CTE chain) exactly as written; inline and `--file` together are refused |
+| `query <conn> "<SELECT ...>" | --file <a.sql>` | read-only SQL (`SELECT`/`WITH`) — `--cache [ttl]` to memoize; `--stats` for reads and server time. `--file` sends a long query (a `VALUES` list, a CTE chain) exactly as written; inline and `--file` together are refused; `--each-schema [pattern]` runs it in every tenant (see [One read in every tenant](#one-read-in-every-tenant-query---each-schema)) |
 | `select <conn> --table T [--schema s] [--where "..."] [--top N] [--columns "a,b"]` | structured SELECT |
 | `count <conn> <table> | --table T [--where "..."]` | just the count (cheap in tokens); the table can be positional, like `describe` |
 | `describe <conn> <table> [--schema s] [--refresh]` | columns/types (uses `schema_cache`) |
@@ -379,6 +379,25 @@ node index.js schemas DEV1 --table Contract    # which tenants have this table
 
 The second form also exposes tenant drift — on `DEV1`, `Contract` has 15 columns in
 `tenant1` but 12 in `tenant2` and `tenant3`.
+
+### One read in every tenant (`query --each-schema`)
+
+The same read in every user schema with tables, one schema at a time, each in the database its route sends it to.
+Write `{schema}` where the schema goes (also inside string literals, e.g. `OBJECT_ID('{schema}.usp_Report')`):
+
+```bash
+dbq query PRD "SELECT COUNT(*) AS n FROM {schema}.Contract WHERE Status = 2" --each-schema
+dbq query PRD --file fingerprint.sql --each-schema 'tenant1*' --format json      # glob, case-insensitive
+dbq query PRD "SELECT MAX(Version) AS v FROM {schema}.VersionInfo" --each-schema --table VersionInfo
+```
+
+- Rows come back with a `schema` column first (a `schema` column of the SQL itself becomes `schema_1`); the row cap is
+  `--top` (default 500 here).
+- `--table T` keeps only the schemas that hold `T`, so helper schemas without the table do not show up as failures.
+- A schema that fails (missing table, timeout) does not stop the others: the failures are listed on stderr at the end
+  and the exit code is 1.
+- Read-only like any `query`; the schema name must be a plain identifier (it goes into the SQL). At most 300 schemas
+  per run: narrow with a pattern. `--schema` and `--stats` are refused with it.
 
 ### Tenants in more than one database (`<CONN>_ROUTES`)
 

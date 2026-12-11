@@ -23,6 +23,10 @@
  *                                          DECLARE @v type = x / SET @v = x; or ONE system sp_help* (closed
  *                                          list) | sp_columns | sp_helptext | sp_describe_first_result_set |
  *                                          sp_spaceused as the whole batch. Procedures go to `exec`.
+ *                                          --each-schema [pattern]: the same read in every user schema with
+ *                                          tables (glob, e.g. 'tenant1*'), {schema} in the SQL; rows get a
+ *                                          `schema` column; a failing schema is listed at the end (exit 1);
+ *                                          with --table T, only the schemas that hold T
  *   select   <conn> --table T [--schema sch] [--where "..."] [--top N] [--columns "a,b"]
  *   count    <conn> <table> | --table T [--where "..."]   Just the count (cheap in tokens)
  *   describe <conn> <table> [--schema sch] [--refresh]   Columns/types (uses schema_cache)
@@ -173,7 +177,7 @@ function parseArgs(argv) {
 // reads the exit code — a warning plus exit 0 reads as success and the wrong belief
 // propagates. `--no-strict-flags` is the escape hatch.
 const KNOWN_FLAGS = new Set([
-  'all', 'cache', 'clear', 'columns', 'device', 'failed', 'file', 'force-prod', 'format', 'full',
+  'all', 'cache', 'clear', 'columns', 'device', 'each-schema', 'failed', 'file', 'force-prod', 'format', 'full',
   'grep', 'no-strict-flags', 'no-tx', 'older-than', 'out', 'password', 'pk', 'raw', 'refresh',
   'schema', 'set', 'table', 'stats', 'timeout', 'top', 'ttl', 'values', 'values-file', 'where', 'yes',
 ]);
@@ -1711,10 +1715,87 @@ function sqlRoute(connName, text, flags) {
   return routeFor(connName, qualifiersInSql(text), explicit);
 }
 
+const SCHEMA_PLACEHOLDER = '{schema}';
+const MAX_EACH_SCHEMA = 300;
+const SYSTEM_SCHEMAS = ['sys', 'INFORMATION_SCHEMA', 'guest', 'db_owner', 'db_accessadmin', 'db_securityadmin',
+  'db_ddladmin', 'db_backupoperator', 'db_datareader', 'db_datawriter', 'db_denydatareader', 'db_denydatawriter'];
+
+/** Pure: a --each-schema value as a case-insensitive matcher; `*` and `?` are wildcards, true/empty = every schema. */
+function schemaPattern(p) {
+  if (p === undefined || p === true || p === '' || p === '*') return () => true;
+  const re = new RegExp('^' + String(p).split(/([*?])/).map(x => (x === '*' ? '.*' : x === '?' ? '.' : x.replace(/[.+^${}()|[\]\\]/g, '\\$&'))).join('') + '$', 'i');
+  return (s) => re.test(String(s));
+}
+
+/** Pure: the SQL for one schema. The template must name {schema}; the name must be a plain identifier (it goes into the SQL). */
+function fillSchema(template, schema) {
+  if (!String(template).includes(SCHEMA_PLACEHOLDER)) throw new Error(`--each-schema needs ${SCHEMA_PLACEHOLDER} in the SQL (e.g. FROM ${SCHEMA_PLACEHOLDER}.MyTable)`);
+  if (!/^[\p{L}_][\p{L}\p{N}_@#$]*$/u.test(String(schema))) throw new Error(`schema name "${schema}" is not a plain identifier: skipped`);
+  return String(template).split(SCHEMA_PLACEHOLDER).join(schema);
+}
+
+/** Pure: the row with `schema` first; a `schema` column of the SQL itself is kept as `schema_1`, not overwritten. */
+function withSchemaColumn(s, row) {
+  const out = { schema: s };
+  for (const [k, v] of Object.entries(row)) out[k === 'schema' ? 'schema_1' : k] = v;
+  return out;
+}
+
+/**
+ * query --each-schema: the same read in every user schema with tables (or the ones the pattern picks), one schema at a
+ * time, each in the database its route sends it to. Rows come back with a `schema` column first; a schema that fails
+ * is reported at the end and does not stop the others.
+ */
+async function cmdQueryEachSchema(connName, template, flags) {
+  if (flags.schema !== undefined) return fail(`--each-schema picks the schemas itself: drop --schema (narrow with --each-schema '<pattern>')`);
+  if (flags.stats) return fail('--each-schema does not combine with --stats: measure one schema with --schema <s> --stats');
+  try { fillSchema(template, 'probe'); } catch (e) { return fail(e.message); }
+  ensureSelectOnly(fillSchema(template, 'probe'));
+  const c = getConn(connName);
+  const match = schemaPattern(flags['each-schema']);
+  const table = flags.table && flags.table !== true ? String(flags.table).replace(/^.*\./, '') : null;
+  const plan = [];
+  for (const t of routeTargets(c)) {
+    const pool = await getPool(connName, undefined, t);
+    try {
+      const req = pool.request();
+      if (table) req.input('t', table);
+      const r = await req.query(`SELECT s.name AS [schema] FROM sys.schemas s
+        WHERE EXISTS (SELECT 1 FROM sys.tables x WHERE x.schema_id = s.schema_id${table ? ' AND x.name = @t' : ''})
+          AND s.name NOT IN (${SYSTEM_SCHEMAS.map(x => `'${x}'`).join(',')}) ORDER BY s.name`);
+      const names = (r.recordset || []).map(x => x.schema).filter(s => (!c.routes || schemaBelongs(c, t, s)) && match(s));
+      if (names.length) plan.push({ target: t, names });
+    } finally { await pool.close(); }
+  }
+  const total = plan.reduce((n, p) => n + p.names.length, 0);
+  if (!total) return fail(`${connName}: no user schema with tables matches "${flags['each-schema'] === true ? '*' : flags['each-schema']}"${table ? ` and holds ` : ''}`);
+  if (total > MAX_EACH_SCHEMA) return fail(`${connName}: ${total} schemas match, above the ${MAX_EACH_SCHEMA} per run: narrow it with --each-schema '<pattern>'`);
+  console.error(`-- ${connName}: ${total} schema(s) in ${plan.length} database(s)`);
+  const rows = [], failed = [];
+  for (const { target, names } of plan) {
+    const pool = await getPool(connName, undefined, target);
+    try {
+      for (const s of names) {
+        let sql;
+        try { sql = fillSchema(template, s); } catch (e) { failed.push(`${s}: ${e.message}`); continue; }
+        try {
+          const r = await logged(connName, 'query', sql, () => pool.request().query(sql));
+          for (const row of r.recordset || []) rows.push(withSchemaColumn(s, row));
+        } catch (e) { failed.push(`${s}: ${String(e.message).split('\n')[0]}`); }
+      }
+    } finally { await pool.close(); }
+  }
+  printRows(rows, { ...flags, top: flags.top || MAX_TOP });
+  for (const f of failed) console.error(`-- failed ${f}`);
+  console.error(`-- ${total - failed.length} of ${total} schema(s) answered${failed.length ? `, ${failed.length} failed` : ''}`);
+  if (failed.length) process.exitCode = 1;
+}
+
 async function cmdQuery(connName, inlineSql, flags) {
   let queryText;
   try { queryText = sqlFromArgs(inlineSql, flags.file, 'query <conn> "SELECT ..." | --file <a.sql>'); }
   catch (e) { return fail(e.message); }
+  if (flags['each-schema'] !== undefined) return cmdQueryEachSchema(connName, queryText, flags);
   ensureSelectOnly(queryText);
   const route = sqlRoute(connName, queryText, flags);
   if (flags.stats) return cmdQueryWithStats(connName, queryText, flags, route);
@@ -2589,7 +2670,7 @@ module.exports = {
   parseStatsMessages, timeoutFromFlag, parseInsertRows, sqlFromArgs, withPositionalTable,
   sqlCode, readOnlyProblem, execProblem, execConnProblem, fragmentProblem, quoteIdent,
   stripSqlNoise, analyzeReadOnlySql, nonProdWriteRefusal, splitDdlBatches, execJsonDocument,
-  DEFAULT_SCHEMA, DEFAULT_TOP, MAX_TOP, KNOWN_FLAGS, renderRows,
+  DEFAULT_SCHEMA, DEFAULT_TOP, MAX_TOP, KNOWN_FLAGS, renderRows, schemaPattern, fillSchema, withSchemaColumn,
   migrateLegacyDb, resolveStateDir, moveFile,
   parseRoutes, targetOf, routeTargets, schemaBelongs, qualifiersInSql, resolveRoute, revertDatabaseProblem, serverKey,
 };

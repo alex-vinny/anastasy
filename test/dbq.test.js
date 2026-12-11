@@ -868,3 +868,40 @@ test('renderRows: table keeps the footer inline, as before', () => {
 test('renderRows: count prints just the number', () => {
   assert.deepStrictEqual(renderRows([{ a: 1 }, { a: 2 }], { format: 'count' }).out, ['2']);
 });
+
+// ── --each-schema: pattern and placeholder ──────────────────────────────────
+const { schemaPattern, fillSchema, withSchemaColumn } = require('../index.js');
+
+test('schemaPattern: no value or * picks every schema', () => {
+  for (const p of [undefined, true, '', '*']) assert.ok(schemaPattern(p)('tenant42'));
+});
+
+test('schemaPattern: glob, case-insensitive, anchored', () => {
+  const m = schemaPattern('tenant1*');
+  assert.ok(m('tenant1') && m('TENANT12') && !m('xtenant1') && !m('tenant2'));
+  const q = schemaPattern('t?');
+  assert.ok(q('t1') && !q('t12'));
+  assert.ok(!schemaPattern('a.b')('axb'), 'a dot is literal, not any character');
+});
+
+test('fillSchema: replaces every {schema} with the name', () => {
+  assert.strictEqual(fillSchema('SELECT 1 FROM {schema}.A a JOIN {schema}.B b ON 1=1', 'tenant7'),
+    'SELECT 1 FROM tenant7.A a JOIN tenant7.B b ON 1=1');
+});
+
+test('fillSchema: refuses SQL without the placeholder', () => {
+  assert.throws(() => fillSchema('SELECT 1', 'tenant7'), /needs \{schema\}/);
+});
+
+test('fillSchema: refuses a schema name that is not a plain identifier (it goes into the SQL)', () => {
+  for (const bad of ['a]; DROP TABLE x;--', 'a b', '1abc', "a'b"]) assert.throws(() => fillSchema('SELECT 1 FROM {schema}.A', bad), /not a plain identifier/, bad);
+});
+
+test('KNOWN_FLAGS has each-schema', () => {
+  assert.ok(KNOWN_FLAGS.has('each-schema'));
+});
+
+test('withSchemaColumn: schema comes first and a schema column of the SQL is kept as schema_1', () => {
+  assert.deepStrictEqual(Object.keys(withSchemaColumn('tenant1', { a: 1 })), ['schema', 'a']);
+  assert.deepStrictEqual(withSchemaColumn('tenant1', { schema: 'x', a: 1 }), { schema: 'tenant1', schema_1: 'x', a: 1 });
+});
