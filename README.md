@@ -43,7 +43,8 @@ table name comes back with the closest real one instead of a bare SQL error.
 - **Helpful failures.** `Invalid column name 'Totl'` comes back with `closest: Order.Total`; a
   table in the wrong tenant schema comes back with the schemas that have it.
 - **Multi-tenant aware.** Schema-per-tenant databases, and tenants spread across databases or
-  servers behind one connection. [Multi-tenant](docs/multi-tenant.md)
+  servers behind one connection; `query --each-schema` runs one read in every tenant.
+  [Multi-tenant](docs/multi-tenant.md)
 - **Measure, don't guess.** `--stats` reports logical reads per table and server time; `exec`
   measures a procedure without keeping its writes. [Measuring](docs/measuring.md)
 - **Your own identity.** SQL logins, expiring session passwords, or Azure AD / Entra ID with MFA
@@ -78,7 +79,7 @@ your machine.
 | [Revert and the journal](docs/revert-and-journal.md) | what is recorded, how undo works, retention |
 | [Context](docs/context.md) | catalog, read history, joins, hints on failed reads |
 | [Measuring](docs/measuring.md) | `query --stats` and `exec` |
-| [Multi-tenant databases](docs/multi-tenant.md) | schemas as tenants, `<CONN>_ROUTES` |
+| [Multi-tenant databases](docs/multi-tenant.md) | schemas as tenants, one read in every tenant, `<CONN>_ROUTES` |
 | [Contributing](docs/contributing.md) | tests |
 
 ## License

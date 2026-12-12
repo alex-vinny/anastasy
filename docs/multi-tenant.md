@@ -32,6 +32,25 @@ node index.js schemas DEV1 --table Contract    # which tenants have this table
 The second form also exposes tenant drift — on `DEV1`, `Contract` has 15 columns in
 `tenant1` but 12 in `tenant2` and `tenant3`.
 
+## One read in every tenant (`query --each-schema`)
+
+The same read in every user schema with tables, one schema at a time, each in the database its route sends it to.
+Write `{schema}` where the schema goes (also inside string literals, e.g. `OBJECT_ID('{schema}.usp_Report')`):
+
+```bash
+dbq query PRD "SELECT COUNT(*) AS n FROM {schema}.Contract WHERE Status = 2" --each-schema
+dbq query PRD --file fingerprint.sql --each-schema 'tenant1*' --format json      # glob, case-insensitive
+dbq query PRD "SELECT MAX(Version) AS v FROM {schema}.VersionInfo" --each-schema --table VersionInfo
+```
+
+- Rows come back with a `schema` column first (a `schema` column of the SQL itself becomes `schema_1`); the row cap is
+  `--top` (default 500 here).
+- `--table T` keeps only the schemas that hold `T`, so helper schemas without the table do not show up as failures.
+- A schema that fails (missing table, timeout) does not stop the others: the failures are listed on stderr at the end
+  and the exit code is 1.
+- Read-only like any `query`; the schema name must be a plain identifier (it goes into the SQL). At most 300 schemas
+  per run: narrow with a pattern. `--schema` and `--stats` are refused with it.
+
 ## Tenants in more than one database (`<CONN>_ROUTES`)
 
 Not every system keeps all its tenants as schemas of one database: a country, a large client or a

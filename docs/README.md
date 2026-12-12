@@ -10,5 +10,5 @@ In these pages, `node index.js …` and `dbq …` are the same call: `dbq` is th
   works, retention
 - [Context](context.md): catalog, read history, joins, hints on a failed read
 - [Measuring](measuring.md): `query --stats` and `exec`
-- [Multi-tenant databases](multi-tenant.md): schemas as tenants, tenants across databases
+- [Multi-tenant databases](multi-tenant.md): schemas as tenants, one read in every tenant, tenants across databases
 - [Contributing](contributing.md): tests

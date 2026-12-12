@@ -36,7 +36,7 @@ node index.js revert-last
 |---|---|
 | `conns` | list configured connections and their flags |
 | `schemas <conn> [--table T]` | list the schemas this database actually has (with `--table`: which schemas hold that table) |
-| `query <conn> "<SELECT ...>" \| --file <a.sql>` | read-only SQL (`SELECT`/`WITH`) — `--cache [ttl]` to memoize; `--stats` for reads and server time. `--file` sends a long query (a `VALUES` list, a CTE chain) exactly as written; inline and `--file` together are refused |
+| `query <conn> "<SELECT ...>" \| --file <a.sql>` | read-only SQL (`SELECT`/`WITH`) — `--cache [ttl]` to memoize; `--stats` for reads and server time. `--file` sends a long query (a `VALUES` list, a CTE chain) exactly as written; inline and `--file` together are refused; `--each-schema [pattern]` runs it in every tenant (see [One read in every tenant](multi-tenant.md#one-read-in-every-tenant-query---each-schema)) |
 | `select <conn> --table T [--schema s] [--where "..."] [--top N] [--columns "a,b"]` | structured SELECT |
 | `count <conn> <table> \| --table T [--schema s] [--where "..."]` | just the count (cheap in tokens); the table can be positional, like `describe` |
 | `describe <conn> <table> [--schema s] [--refresh]` | columns/types (uses `schema_cache`) |
@@ -93,7 +93,7 @@ node scripts/pending-migrations.js --conn <CONN> --repo <path-to-clone> \
 
 Read output is compact by default (tuned for LLM context):
 
-- `--format table|tsv|jsonl|json|count` — default `table`; `count` prints just the number.
+- `--format table|tsv|jsonl|json|count` — default `table`; `count` prints just the number. In `json`, `jsonl` and `tsv`, stdout carries only the data (no rows: `[]` in `json`, nothing in the others); the row count and the truncation notice go to stderr, so `dbq query ... --format json | jq` parses.
 - **Fully-null columns are hidden** by default; use `--full` to show them.
 - `--top N` limits rows (default **50**, max **500**); truncation is reported.
 - On `query`/`select`, `--cache [ttl]` stores the result in `result_cache` (TTL
