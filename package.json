@@ -2,12 +2,12 @@
   "name": "anastasy",
   "version": "1.7.0",
   "author": "alex-vinny",
-  "description": "Reversible SQL Server CLI — SELECT/INSERT/UPDATE/DELETE with a git-like undo journal; every mutation is revertible.",
+  "description": "SQL Server CLI for AI agents with an undo button: every INSERT/UPDATE/DELETE is snapshotted and revertible, queries are validated, production is guarded.",
   "repository": {
     "type": "git",
     "url": "git+https://github.com/alex-vinny/anastasy.git"
   },
-  "homepage": "https://github.com/alex-vinny/anastasy#readme",
+  "homepage": "https://github.com/alex-vinny/anastasy/tree/main/docs",
   "bugs": "https://github.com/alex-vinny/anastasy/issues",
   "bin": {
     "dbq": "index.js"
@@ -29,9 +29,13 @@
   "keywords": [
     "sql-server",
     "mssql",
+    "azure-sql",
     "cli",
+    "ai-agents",
+    "llm-tools",
+    "claude-code",
+    "database",
     "undo",
-    "reversible",
-    "database"
+    "reversible"
   ]
 }
