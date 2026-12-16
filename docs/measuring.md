@@ -17,6 +17,23 @@ same whether they were in memory or not. Elapsed time swings with cache and load
 Add `OPTION (RECOMPILE)` to the query so a cached plan from before the index does
 not hide it. `--stats` skips `--cache` (a cached answer has no reads).
 
+## A batch with #temp tables (`query --temp`)
+
+A script that loads a local `#temp` table and reads it (the way an application batch does) runs with `--temp`:
+
+```bash
+dbq query PRD_RO --file ./script.sql --temp --stats
+```
+
+- Accepted on top of the normal reads: `SELECT ... INTO #t`, `INSERT [INTO] #t`, `CREATE TABLE #t`,
+  `CREATE [UNIQUE] [CLUSTERED|NONCLUSTERED] INDEX ... ON #t`, `DROP TABLE [IF EXISTS] #t[, #u]`,
+  `SET NOCOUNT ON|OFF` and `SET STATISTICS IO|TIME|XML|PROFILE ON|OFF`. Only local `#t`: a `##global`
+  table, a real table, `UPDATE`/`DELETE` and `INSERT ... EXEC` are still refused.
+- The batch runs in a transaction that is always rolled back, and every result set is printed.
+- One batch, no `GO`: SQL Server refuses to create the same `#t` twice in one batch, even after a
+  `DROP` — give each step its own temp table.
+- Not with `--cache` or `--each-schema`.
+
 ## Measuring a procedure (`exec`)
 
 `query` does not run `EXEC`. To read what a procedure returns, or to measure it, use `exec`:

@@ -27,6 +27,10 @@
  *                                          tables (glob, e.g. 'tenant1*'), {schema} in the SQL; rows get a
  *                                          `schema` column; a failing schema is listed at the end (exit 1);
  *                                          with --table T, only the schemas that hold T
+ *                                          --temp: also local #temp tables (SELECT ... INTO #t, INSERT INTO #t,
+ *                                          CREATE TABLE #t, CREATE INDEX ... ON #t, DROP TABLE [IF EXISTS] #t)
+ *                                          and SET NOCOUNT / SET STATISTICS; the batch runs in a transaction
+ *                                          that is ALWAYS rolled back, and every result set is printed
  *   select   <conn> --table T [--schema sch] [--where "..."] [--top N] [--columns "a,b"]
  *   count    <conn> <table> | --table T [--where "..."]   Just the count (cheap in tokens)
  *   describe <conn> <table> [--schema sch] [--refresh]   Columns/types (uses schema_cache)
@@ -179,7 +183,7 @@ function parseArgs(argv) {
 const KNOWN_FLAGS = new Set([
   'all', 'cache', 'clear', 'columns', 'device', 'each-schema', 'failed', 'file', 'force-prod', 'format', 'full',
   'grep', 'no-strict-flags', 'no-tx', 'older-than', 'out', 'password', 'pk', 'raw', 'refresh',
-  'schema', 'set', 'table', 'stats', 'timeout', 'top', 'ttl', 'values', 'values-file', 'where', 'yes',
+  'schema', 'set', 'table', 'stats', 'temp', 'timeout', 'top', 'ttl', 'values', 'values-file', 'where', 'yes',
 ]);
 
 /**
@@ -1434,7 +1438,7 @@ function sqlTokens(clean) {
  * Pure: is this batch a read `query` may run? Returns { ok, problems[] } — every problem found,
  * not just the first, so one round trip fixes them all.
  */
-function analyzeReadOnlySql(text) {
+function analyzeReadOnlySql(text, { temp = false } = {}) {
   let clean;
   try { clean = stripSqlNoise(text); }
   catch (e) { return { ok: false, problems: [`${e.message} — cannot check a batch whose literals or comments do not close`] }; }
@@ -1445,7 +1449,8 @@ function analyzeReadOnlySql(text) {
 
   const first = tokens.find(t => t.t !== ';' && t.t !== '(');
   if (!first) return { ok: false, problems: ['empty query'] };
-  if (first.kind !== 'word' || !['select', 'with', 'declare', 'set', 'exec', 'execute'].includes(first.t)) {
+  const tempOk = temp ? tempStatementTokens(tokens) : new Set();
+  if (first.kind !== 'word' || !['select', 'with', 'declare', 'set', 'exec', 'execute'].includes(first.t) && !tempOk.has(tokens.indexOf(first))) {
     // A procedure name as the first statement of a batch runs WITHOUT the word EXEC.
     add(`must start with SELECT or WITH (optionally after DECLARE @v / SET @v); starts with "${first.t}"`);
   }
@@ -1458,7 +1463,9 @@ function analyzeReadOnlySql(text) {
     }
     if (tok.kind !== 'word') return;
     const w = tok.t;
-    if (QUERY_REFUSED.has(w)) {
+    if (tempOk.has(i)) {
+      return;
+    } else if (QUERY_REFUSED.has(w)) {
       add(`${w.toUpperCase()}: ${QUERY_REFUSED.get(w)}`);
     } else if (/^xp_/.test(w)) {
       add(`${w}: extended procedures are not run by dbq query`);
@@ -1485,6 +1492,53 @@ function analyzeReadOnlySql(text) {
   return { ok: problems.length === 0, problems };
 }
 
+const isLocalTemp = (tok) => !!tok && tok.kind === 'var' && /^#[^#]/.test(tok.t);
+
+/**
+ * Pure: indexes of the tokens `query --temp` lets through — each one opens a statement whose only target
+ * is a local #temp table (never ##global), or a read-only session option. Every other token is still
+ * checked by the normal rules.
+ */
+function tempStatementTokens(tokens) {
+  const ok = new Set();
+  const at = (j) => tokens[j] || { t: '', kind: '' };
+  tokens.forEach((tok, i) => {
+    if (tok.kind !== 'word') return;
+    const w = tok.t;
+    if (w === 'into' && isLocalTemp(at(i + 1))) ok.add(i);
+    else if (w === 'insert' && (isLocalTemp(at(i + 1)) || at(i + 1).t === 'into' && isLocalTemp(at(i + 2)))) ok.add(i);
+    else if (w === 'create') {
+      let j = i + 1;
+      if (at(j).t === 'table') { if (isLocalTemp(at(j + 1))) ok.add(i); return; }
+      if (at(j).t === 'unique') j++;
+      if (at(j).t === 'clustered' || at(j).t === 'nonclustered') j++;
+      if (at(j).t !== 'index') return;
+      j++;
+      if (at(j).kind === 'word') j++;
+      else if (at(j).t === '[' && at(j + 1).t === ']') j += 2;
+      else return;
+      if (at(j).t === 'on' && isLocalTemp(at(j + 1))) ok.add(i);
+    } else if (w === 'drop' && at(i + 1).t === 'table') {
+      let j = i + 2;
+      const ifAt = at(j).t === 'if' && at(j + 1).t === 'exists' ? j : -1;
+      if (ifAt >= 0) j += 2;
+      if (!isLocalTemp(at(j))) return;
+      for (j++; at(j).t === ','; j += 2) if (!isLocalTemp(at(j + 1))) return;
+      ok.add(i);
+      if (ifAt >= 0) ok.add(ifAt);
+    } else if (w === 'set') {
+      const option = at(i + 1).t;
+      let j = i + 2;
+      if (option === 'statistics') {
+        if (!['io', 'time', 'xml', 'profile'].includes(at(j).t)) return;
+        for (j++; at(j).t === ','; j += 2) if (!['io', 'time', 'xml', 'profile'].includes(at(j + 1).t)) return;
+      } else if (option !== 'nocount') return;
+      if (at(j).t === 'on' || at(j).t === 'off') ok.add(i);
+    }
+  });
+  return ok;
+}
+
 // EXEC passes only as `EXEC [sys.]sp_help|sp_columns|... args` filling the whole batch.
 function safeExecProblem(clean, execCount, first) {
   const generic = 'EXEC/EXECUTE: query runs only system sp_help* / sp_columns / sp_helptext / '
@@ -1509,18 +1563,21 @@ function safeExecProblem(clean, execCount, first) {
 }
 
 /** Pure: the CLI refusal text for a batch `query` will not run, or null. */
-function readOnlyProblem(text) {
-  const r = analyzeReadOnlySql(text);
+function readOnlyProblem(text, opts = {}) {
+  const r = analyzeReadOnlySql(text, opts);
   if (r.ok) return null;
+  let usesTemp = false;
+  try { usesTemp = !opts.temp && /#[^#\s]/.test(stripSqlNoise(text)); } catch (e) { /* the problems already say it */ }
   return "'query' is read-only and refused this batch (comments, strings and [identifiers] were ignored):\n"
     + r.problems.map(p => `  - ${p}`).join('\n')
+    + (usesTemp ? '\nOnly local #temp tables are written? Add --temp (the batch then runs in a transaction that is always rolled back).' : '')
     + '\nUse insert/update/delete for journaled row changes, ddl for CREATE/ALTER/DROP, or'
     + " 'dbq exec <conn> \"EXEC schema.Proc ...\"' (always rolled back) for a procedure."
     + '\nA column named like a keyword can be written [Bracketed].';
 }
 
-function ensureSelectOnly(text) {
-  const problem = readOnlyProblem(text);
+function ensureSelectOnly(text, opts = {}) {
+  const problem = readOnlyProblem(text, opts);
   if (problem) fail(problem);
 }
 
@@ -1795,7 +1852,11 @@ async function cmdQuery(connName, inlineSql, flags) {
   let queryText;
   try { queryText = sqlFromArgs(inlineSql, flags.file, 'query <conn> "SELECT ..." | --file <a.sql>'); }
   catch (e) { return fail(e.message); }
-  if (flags['each-schema'] !== undefined) return cmdQueryEachSchema(connName, queryText, flags);
+  if (flags['each-schema'] !== undefined) {
+    if (flags.temp) return fail('--temp does not combine with --each-schema.');
+    return cmdQueryEachSchema(connName, queryText, flags);
+  }
+  if (flags.temp) return cmdQueryTemp(connName, queryText, flags);
   ensureSelectOnly(queryText);
   const route = sqlRoute(connName, queryText, flags);
   if (flags.stats) return cmdQueryWithStats(connName, queryText, flags, route);
@@ -1830,6 +1891,48 @@ async function cmdQueryWithStats(connName, queryText, flags, route) {
     printRows(r.recordset, flags);
     printStats(parseStatsMessages(messages), wallMs);
   } finally {
+    await pool.close();
+  }
+}
+
+/**
+ * `query --temp`: the guard also accepts writes whose only target is a local #temp table, and the batch
+ * runs in a transaction that is always rolled back — a second wall should the guard miss a write.
+ * No result cache; every result set is printed, as in `exec`.
+ */
+async function cmdQueryTemp(connName, queryText, flags) {
+  if (flags.cache !== undefined) return fail('--temp does not combine with --cache.');
+  ensureSelectOnly(queryText, { temp: true });
+  const pool = await getPool(connName, undefined, sqlRoute(connName, queryText, flags));
+  const tx = new sql.Transaction(pool);
+  let open = false;
+  try {
+    await tx.begin();
+    open = true;
+    const req = new sql.Request(tx);
+    const messages = [];
+    req.on('info', m => messages.push(m.message));
+    const t0 = Date.now();
+    const r = await logged(connName, 'query', queryText,
+      () => req.query(`${flags.stats ? 'SET STATISTICS IO, TIME ON;\n' : ''}${queryText}\n;SELECT @@TRANCOUNT AS __dbq_trancount;`),
+      (res) => (res?.recordsets || []).slice(0, -1).reduce((n, set) => n + set.length, 0));
+    const wallMs = Date.now() - t0;
+    const sets = r.recordsets.slice(0, -1);
+    if (r.recordsets[r.recordsets.length - 1]?.[0]?.__dbq_trancount === 0) {
+      open = false;
+      fail('The batch ended the transaction itself; nothing was rolled back by dbq.');
+    }
+    sets.forEach((rows, i) => {
+      if (sets.length > 1) console.log(`-- result set ${i + 1}/${sets.length}`);
+      printRows(rows, flags);
+    });
+    if (sets.length === 0) console.log('(no result set)');
+    if (flags.stats) printStats(parseStatsMessages(messages), wallMs);
+  } finally {
+    if (open) {
+      try { await tx.rollback(); console.error('-- query --temp: rolled back.'); }
+      catch (e) { console.error('-- query --temp: rollback failed: ' + e.message); }
+    }
     await pool.close();
   }
 }

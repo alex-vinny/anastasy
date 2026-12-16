@@ -1,6 +1,6 @@
 {
   "name": "anastasy",
-  "version": "1.8.0",
+  "version": "1.9.0",
   "author": "alex-vinny",
   "description": "SQL Server CLI for AI agents with an undo button: every INSERT/UPDATE/DELETE is snapshotted and revertible, queries are validated, production is guarded.",
   "repository": {

@@ -905,3 +905,37 @@ test('withSchemaColumn: schema comes first and a schema column of the SQL is kep
   assert.deepStrictEqual(Object.keys(withSchemaColumn('tenant1', { a: 1 })), ['schema', 'a']);
   assert.deepStrictEqual(withSchemaColumn('tenant1', { schema: 'x', a: 1 }), { schema: 'tenant1', schema_1: 'x', a: 1 });
 });
+
+// ── query --temp: only local #temp tables are written ──
+test('readOnlyProblem --temp: statements on local #temp tables pass', () => {
+  const ok = (q) => assert.strictEqual(readOnlyProblem(q, { temp: true }), null, q);
+  ok('SET NOCOUNT ON; DROP TABLE IF EXISTS #o; SELECT DISTINCT x INTO #o FROM t; CREATE UNIQUE CLUSTERED INDEX IX_o ON #o (x); SELECT COUNT(1) FROM #o; DROP TABLE IF EXISTS #o, #e;');
+  ok('CREATE TABLE #t (id int); INSERT INTO #t SELECT id FROM s; INSERT #t (id) VALUES (1); SELECT * FROM #t; DROP TABLE #t');
+  ok('SET STATISTICS IO, TIME ON; DECLARE @a int = 1; SELECT TOP (@a) x INTO #e FROM t ORDER BY x OPTION (MAXDOP 2); SET STATISTICS IO, TIME OFF;');
+  ok('CREATE INDEX [ix e] ON #e (x); CREATE NONCLUSTERED INDEX ix2 ON #e (y)');
+});
+
+test('readOnlyProblem --temp: anything that is not a local #temp table is still refused', () => {
+  const no = (q, re) => assert.match(readOnlyProblem(q, { temp: true }) || '', re, q);
+  no('SELECT x INTO dbo.t FROM s', /INTO/);
+  no('SELECT x INTO ##g FROM s', /INTO/);
+  no('INSERT INTO dbo.t SELECT 1', /INSERT/);
+  no('UPDATE #t SET x = 1', /UPDATE/);
+  no('DELETE FROM #t', /DELETE/);
+  no('DROP TABLE #t, dbo.t', /DROP/);
+  no('DROP TABLE dbo.t', /DROP/);
+  no('CREATE TABLE dbo.t (id int)', /CREATE/);
+  no('CREATE INDEX ix ON dbo.t (x)', /CREATE/);
+  no('CREATE PROCEDURE #p AS SELECT 1', /CREATE/);
+  no('INSERT INTO #t EXEC dbo.Proc', /EXEC/);
+  no('SET XACT_ABORT ON; SELECT 1', /SET/);
+  no('SET STATISTICS IO ON; COMMIT', /COMMIT/);
+  no('IF 1 = 1 SELECT 1', /IF/);
+});
+
+test('readOnlyProblem: without --temp a #temp batch is refused and the refusal points to --temp', () => {
+  const p = readOnlyProblem('SELECT x INTO #e FROM t; SELECT * FROM #e');
+  assert.match(p, /INTO/);
+  assert.match(p, /--temp/);
+  assert.doesNotMatch(readOnlyProblem('DELETE FROM t') || '', /--temp/);
+});
