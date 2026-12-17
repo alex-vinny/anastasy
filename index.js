@@ -2647,11 +2647,15 @@ async function cmdRevert(id, flags) {
       }
       console.log(`Revert delete: ${entry.undo.rows.length} row(s) reinserted.`);
     } else if (entry.undo.kind === 'delete-pks') {
-      // INSERT: remove the inserted PKs
-      const req = new sql.Request(tx);
-      const list = entry.undo.pks.map((p, i) => { req.input('p' + i, p); return '@p' + i; }).join(', ');
-      const r = await req.query(`DELETE FROM ${qual(schema, table)} WHERE ${quoteIdent(pk)} IN (${list})`);
-      console.log(`Revert insert: ${r.rowsAffected[0]} row(s) removed.`);
+      // INSERT: remove the inserted PKs, in batches under SQL Server's 2100-parameter cap
+      let removed = 0;
+      for (const batch of chunks(entry.undo.pks, PK_BATCH)) {
+        const req = new sql.Request(tx);
+        const list = batch.map((p, i) => { req.input('p' + i, p); return '@p' + i; }).join(', ');
+        const r = await req.query(`DELETE FROM ${qual(schema, table)} WHERE ${quoteIdent(pk)} IN (${list})`);
+        removed += r.rowsAffected[0];
+      }
+      console.log(`Revert insert: ${removed} row(s) removed.`);
     } else if (entry.undo.kind === 'none') {
       await tx.rollback();
       fail(`Entry #${entry.seq} is DDL (op=ddl) and is not auto-revertible. Undo it manually with another 'ddl'.`);
@@ -2669,6 +2673,16 @@ async function cmdRevert(id, flags) {
   } finally {
     await pool.close();
   }
+}
+
+/** SQL Server refuses a request with more than 2100 parameters; a revert binds one per PK. */
+const PK_BATCH = 2000;
+
+/** Splits a list into consecutive slices of at most `size` items. */
+function chunks(list, size) {
+  const out = [];
+  for (let i = 0; i < list.length; i += size) out.push(list.slice(i, i + size));
+  return out;
 }
 
 async function cmdRevertLast(flags) {
@@ -2776,4 +2790,5 @@ module.exports = {
   DEFAULT_SCHEMA, DEFAULT_TOP, MAX_TOP, KNOWN_FLAGS, renderRows, schemaPattern, fillSchema, withSchemaColumn,
   migrateLegacyDb, resolveStateDir, moveFile,
   parseRoutes, targetOf, routeTargets, schemaBelongs, qualifiersInSql, resolveRoute, revertDatabaseProblem, serverKey,
+  chunks, PK_BATCH,
 };

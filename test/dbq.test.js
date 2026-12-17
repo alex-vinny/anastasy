@@ -939,3 +939,15 @@ test('readOnlyProblem: without --temp a #temp batch is refused and the refusal p
   assert.match(p, /--temp/);
   assert.doesNotMatch(readOnlyProblem('DELETE FROM t') || '', /--temp/);
 });
+
+// ── chunks: revert of a large insert stays under SQL Server's 2100-parameter cap ──────────────
+test('chunks: a 3300-PK insert reverts in batches no larger than PK_BATCH, nothing lost', () => {
+  const { chunks, PK_BATCH } = require('../index.js');
+  assert.ok(PK_BATCH < 2100);
+  const pks = Array.from({ length: 3300 }, (_, i) => i + 1);
+  const batches = chunks(pks, PK_BATCH);
+  assert.deepStrictEqual(batches.map(b => b.length), [2000, 1300]);
+  assert.deepStrictEqual(batches.flat(), pks);
+  assert.deepStrictEqual(chunks([], PK_BATCH), []);
+  assert.deepStrictEqual(chunks([7], PK_BATCH), [[7]]);
+});
