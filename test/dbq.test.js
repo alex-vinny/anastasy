@@ -933,6 +933,31 @@ test('readOnlyProblem --temp: anything that is not a local #temp table is still 
   no('IF 1 = 1 SELECT 1', /IF/);
 });
 
+// ── query --temp: table variables declared in the batch ──
+test('readOnlyProblem --temp: a table variable declared in the batch takes INSERT', () => {
+  const ok = (q) => assert.strictEqual(readOnlyProblem(q, { temp: true }), null, q);
+  ok("DECLARE @tIds TABLE (Id bigint NOT NULL PRIMARY KEY);\n"
+    + "INSERT INTO @tIds SELECT DISTINCT TRY_CAST(value AS bigint) FROM STRING_SPLIT(@Ids, ',') WHERE TRY_CAST(value AS bigint) IS NOT NULL;\n"
+    + 'SELECT TOP (@Take) c.Id FROM tenant1.Item c WHERE c.GroupId IN (SELECT Id FROM @tIds) OPTION (OPTIMIZE FOR UNKNOWN)');
+  ok('DECLARE @a int = 1, @t AS TABLE (Id int); INSERT @t (Id) VALUES (1); SELECT * FROM @t');
+});
+
+test('readOnlyProblem --temp: table variable writes other than INSERT, or undeclared targets, are refused', () => {
+  const no = (q, re) => assert.match(readOnlyProblem(q, { temp: true }) || '', re, q);
+  no('INSERT INTO @x SELECT 1', /INSERT/);
+  no('DECLARE @x int = 1; INSERT INTO @x SELECT 1', /INSERT/);
+  no('DECLARE @t TABLE (Id int); UPDATE @t SET Id = 2', /UPDATE/);
+  no('DECLARE @t TABLE (Id int); DELETE FROM @t', /DELETE/);
+  no('DECLARE @t TABLE (Id int); INSERT INTO @t EXEC dbo.Proc', /EXEC/);
+  no('DECLARE @t TABLE (Id int); INSERT INTO dbo.t SELECT Id FROM @t', /INSERT/);
+});
+
+test('readOnlyProblem: without --temp a table variable is refused and the refusal points to --temp', () => {
+  const p = readOnlyProblem('DECLARE @t TABLE (Id int); INSERT INTO @t SELECT 1; SELECT * FROM @t');
+  assert.match(p, /table variables/);
+  assert.match(p, /--temp/);
+});
+
 test('readOnlyProblem: without --temp a #temp batch is refused and the refusal points to --temp', () => {
   const p = readOnlyProblem('SELECT x INTO #e FROM t; SELECT * FROM #e');
   assert.match(p, /INTO/);

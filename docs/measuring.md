@@ -19,7 +19,8 @@ not hide it. `--stats` skips `--cache` (a cached answer has no reads).
 
 ## A batch with #temp tables (`query --temp`)
 
-A script that loads a local `#temp` table and reads it (the way an application batch does) runs with `--temp`:
+A script that loads a local `#temp` table or a table variable and reads it (the way an application batch does)
+runs with `--temp`:
 
 ```bash
 dbq query PRD_RO --file ./script.sql --temp --stats
@@ -29,6 +30,10 @@ dbq query PRD_RO --file ./script.sql --temp --stats
   `CREATE [UNIQUE] [CLUSTERED|NONCLUSTERED] INDEX ... ON #t`, `DROP TABLE [IF EXISTS] #t[, #u]`,
   `SET NOCOUNT ON|OFF` and `SET STATISTICS IO|TIME|XML|PROFILE ON|OFF`. Only local `#t`: a `##global`
   table, a real table, `UPDATE`/`DELETE` and `INSERT ... EXEC` are still refused.
+- Table variables: `DECLARE @t [AS] TABLE (...)` (also in a list, `DECLARE @a int, @t TABLE (...)`) and
+  `INSERT [INTO] @t`, only for a `@t` the batch declares as a table. `UPDATE @t`/`DELETE @t` are refused.
+  Use them to measure an application query exactly as it ships (a table variable has no statistics, so
+  rewriting it to `#temp` changes the plan).
 - The batch runs in a transaction that is always rolled back, and every result set is printed.
 - One batch, no `GO`: SQL Server refuses to create the same `#t` twice in one batch, even after a
   `DROP` — give each step its own temp table.

@@ -29,7 +29,8 @@
  *                                          with --table T, only the schemas that hold T
  *                                          --temp: also local #temp tables (SELECT ... INTO #t, INSERT INTO #t,
  *                                          CREATE TABLE #t, CREATE INDEX ... ON #t, DROP TABLE [IF EXISTS] #t)
- *                                          and SET NOCOUNT / SET STATISTICS; the batch runs in a transaction
+ *                                          and SET NOCOUNT / SET STATISTICS; also DECLARE @t TABLE and
+ *                                          INSERT [INTO] @t for a table variable the batch declares; the batch runs in a transaction
  *                                          that is ALWAYS rolled back, and every result set is printed
  *   select   <conn> --table T [--schema sch] [--where "..."] [--top N] [--columns "a,b"]
  *   count    <conn> <table> | --table T [--where "..."]   Just the count (cheap in tokens)
@@ -98,7 +99,8 @@
  *     anywhere in the batch: EXEC/EXECUTE (except the sp_help family above), INSERT, UPDATE,
  *     DELETE, MERGE, DROP, TRUNCATE, ALTER, CREATE, GRANT/REVOKE/DENY, BACKUP/RESTORE, DBCC,
  *     KILL, SHUTDOWN, BULK, OPENROWSET/OPENQUERY/OPENDATASOURCE, sp_executesql, xp_*,
- *     SELECT ... INTO, BEGIN/COMMIT/ROLLBACK, WAITFOR, control flow, cursors and table variables.
+ *     SELECT ... INTO, BEGIN/COMMIT/ROLLBACK, WAITFOR, control flow, cursors and table variables
+ *     (--temp lets a table variable declared in the batch through, with INSERT as its only write).
  *     An unterminated literal or comment is refused (fails closed).
  *   - DBQ_ENV_FILE=<path> reads connections from another .env (tests; announced on stderr).
  *     DBQ_DB_FILE=<path> uses another dbq.sqlite (tests).
@@ -1449,7 +1451,7 @@ function analyzeReadOnlySql(text, { temp = false } = {}) {
 
   const first = tokens.find(t => t.t !== ';' && t.t !== '(');
   if (!first) return { ok: false, problems: ['empty query'] };
-  const tempOk = temp ? tempStatementTokens(tokens) : new Set();
+  const tempOk = temp ? tempStatementTokens(tokens, tableVariableNames(tokens)) : new Set();
   if (first.kind !== 'word' || !['select', 'with', 'declare', 'set', 'exec', 'execute'].includes(first.t) && !tempOk.has(tokens.indexOf(first))) {
     // A procedure name as the first statement of a batch runs WITHOUT the word EXEC.
     add(`must start with SELECT or WITH (optionally after DECLARE @v / SET @v); starts with "${first.t}"`);
@@ -1480,8 +1482,9 @@ function analyzeReadOnlySql(text, { temp = false } = {}) {
     }
   });
 
-  // DECLARE @t TABLE (also inside a comma list: DECLARE @a int, @t TABLE (...)).
-  if (/@[\p{L}\p{N}_@#$]+\s+(?:as\s+)?table\b/iu.test(clean)) {
+  // DECLARE @t TABLE (also inside a comma list: DECLARE @a int, @t TABLE (...)). --temp lets it through: the only
+  // write it takes is INSERT (tempStatementTokens), and the batch is rolled back anyway.
+  if (!temp && /@[\p{L}\p{N}_@#$]+\s+(?:as\s+)?table\b/iu.test(clean)) {
     add('table variables (DECLARE @t TABLE) are not allowed — only scalar variables');
   }
 
@@ -1494,19 +1497,33 @@ function analyzeReadOnlySql(text, { temp = false } = {}) {
 
 const isLocalTemp = (tok) => !!tok && tok.kind === 'var' && /^#[^#]/.test(tok.t);
 
+/** Pure: names of the table variables the batch declares (DECLARE @t [AS] TABLE, also inside a comma list). */
+function tableVariableNames(tokens) {
+  const names = new Set();
+  tokens.forEach((tok, i) => {
+    if (tok.kind !== 'var' || !/^@[^@]/.test(tok.t)) return;
+    const prev = tokens[i - 1];
+    if (!prev || (prev.t !== 'declare' && prev.t !== ',')) return;
+    const j = tokens[i + 1] && tokens[i + 1].t === 'as' ? i + 2 : i + 1;
+    if (tokens[j] && tokens[j].kind === 'word' && tokens[j].t === 'table') names.add(tok.t);
+  });
+  return names;
+}
+
 /**
  * Pure: indexes of the tokens `query --temp` lets through — each one opens a statement whose only target
  * is a local #temp table (never ##global), or a read-only session option. Every other token is still
  * checked by the normal rules.
  */
-function tempStatementTokens(tokens) {
+function tempStatementTokens(tokens, tableVars = new Set()) {
   const ok = new Set();
   const at = (j) => tokens[j] || { t: '', kind: '' };
+  const isTarget = (tok) => isLocalTemp(tok) || (tok.kind === 'var' && tableVars.has(tok.t));
   tokens.forEach((tok, i) => {
     if (tok.kind !== 'word') return;
     const w = tok.t;
-    if (w === 'into' && isLocalTemp(at(i + 1))) ok.add(i);
-    else if (w === 'insert' && (isLocalTemp(at(i + 1)) || at(i + 1).t === 'into' && isLocalTemp(at(i + 2)))) ok.add(i);
+    if (w === 'into' && isTarget(at(i + 1))) ok.add(i);
+    else if (w === 'insert' && (isTarget(at(i + 1)) || at(i + 1).t === 'into' && isTarget(at(i + 2)))) ok.add(i);
     else if (w === 'create') {
       let j = i + 1;
       if (at(j).t === 'table') { if (isLocalTemp(at(j + 1))) ok.add(i); return; }
@@ -1567,10 +1584,13 @@ function readOnlyProblem(text, opts = {}) {
   const r = analyzeReadOnlySql(text, opts);
   if (r.ok) return null;
   let usesTemp = false;
-  try { usesTemp = !opts.temp && /#[^#\s]/.test(stripSqlNoise(text)); } catch (e) { /* the problems already say it */ }
+  try {
+    const clean = stripSqlNoise(text);
+    usesTemp = !opts.temp && (/#[^#\s]/.test(clean) || /@[\p{L}\p{N}_@#$]+\s+(?:as\s+)?table\b/iu.test(clean));
+  } catch (e) { /* the problems already say it */ }
   return "'query' is read-only and refused this batch (comments, strings and [identifiers] were ignored):\n"
     + r.problems.map(p => `  - ${p}`).join('\n')
-    + (usesTemp ? '\nOnly local #temp tables are written? Add --temp (the batch then runs in a transaction that is always rolled back).' : '')
+    + (usesTemp ? '\nOnly local #temp tables or table variables are written? Add --temp (the batch then runs in a transaction that is always rolled back).' : '')
     + '\nUse insert/update/delete for journaled row changes, ddl for CREATE/ALTER/DROP, or'
     + " 'dbq exec <conn> \"EXEC schema.Proc ...\"' (always rolled back) for a procedure."
     + '\nA column named like a keyword can be written [Bracketed].';
@@ -1896,7 +1916,8 @@ async function cmdQueryWithStats(connName, queryText, flags, route) {
 }
 
 /**
- * `query --temp`: the guard also accepts writes whose only target is a local #temp table, and the batch
+ * `query --temp`: the guard also accepts writes whose only target is a local #temp table or a table variable
+ * declared in the batch (INSERT only), and the batch
  * runs in a transaction that is always rolled back — a second wall should the guard miss a write.
  * No result cache; every result set is printed, as in `exec`.
  */

@@ -13,7 +13,7 @@
   comments, string literals and `[bracketed]`/`"quoted"` identifiers, then checks **every token of the
   batch** and lists every problem it finds: `EXEC`, DML, `MERGE`, `SELECT ... INTO`, DDL, permissions,
   `BACKUP`/`DBCC`/`KILL`, `OPENROWSET`/`OPENQUERY`, `sp_executesql`, `xp_*`, transactions, `WAITFOR`,
-  control flow, cursors, table variables, session `SET` options. A literal or comment that does not close
+  control flow, cursors, table variables (accepted with `--temp`, INSERT only), session `SET` options. A literal or comment that does not close
   is refused (fails closed).
 - `--where` (`select`, `count`, `update`, `delete`) and `--columns` (`select`) are pasted into the SQL
   dbq builds, so they get the same token check as `query`: no `;`, and nothing `query` refuses
